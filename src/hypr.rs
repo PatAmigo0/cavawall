@@ -117,24 +117,28 @@ pub fn read_reply(s: &mut UnixStream, raw: &mut Vec<u8>) -> Option<bool> {
     }
 }
 
+/// A workspace by name: special workspaces carry no id in Hyprland's IPC.
+/// An empty name is no workspace, as on a monitor with no special one open
+fn workspace<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    v.get(key)?.get("name")?.as_str().filter(|n| !n.is_empty())
+}
+
 /// The covered monitors from a complete reply
 pub fn parse_covered(raw: &[u8]) -> Option<BTreeSet<String>> {
     let mut docs = serde_json::Deserializer::from_slice(raw).into_iter::<serde_json::Value>();
     let monitors = docs.next()?.ok()?;
     let clients = docs.next()?.ok()?;
 
-    let id = |v: &serde_json::Value, key: &str| v.get(key).and_then(|w| w.get("id")).and_then(serde_json::Value::as_i64);
-    let fullscreen_ws: Vec<i64> = clients
+    let fullscreen_ws: Vec<&str> = clients
         .as_array()?
         .iter()
         .filter(|c| c.get("fullscreen").and_then(serde_json::Value::as_i64).unwrap_or(0) != 0)
-        .filter_map(|c| id(c, "workspace"))
+        .filter_map(|c| workspace(c, "workspace"))
         .collect();
     let mut out = BTreeSet::new();
     for m in monitors.as_array()? {
         let Some(name) = m.get("name").and_then(serde_json::Value::as_str) else { continue };
-        // A special workspace id of 0 means none is open on this monitor
-        let visible = [id(m, "activeWorkspace"), id(m, "specialWorkspace").filter(|&i| i != 0)];
+        let visible = [workspace(m, "activeWorkspace"), workspace(m, "specialWorkspace")];
         if visible.iter().flatten().any(|w| fullscreen_ws.contains(w)) {
             out.insert(name.to_owned());
         }
@@ -144,9 +148,41 @@ pub fn parse_covered(raw: &[u8]) -> Option<BTreeSet<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::relevant;
+    use super::{parse_covered, relevant};
+    use std::collections::BTreeSet;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
+
+    const MONITORS: &str = r#"[
+        {"name":"eDP-1","activeWorkspace":{"address":"13","id":13,"type":"normal","name":"13"},
+         "specialWorkspace":{"address":"special:vm","type":"special","name":"special:vm"}},
+        {"name":"DP-1","activeWorkspace":{"address":"2","id":2,"type":"normal","name":"2"},
+         "specialWorkspace":{"address":"","type":"","name":""}}
+    ]"#;
+
+    fn covered(clients: &str) -> Option<BTreeSet<String>> {
+        parse_covered(format!("{MONITORS}\n\n\n{clients}").as_bytes())
+    }
+
+    #[test]
+    fn fullscreen_on_an_open_special_workspace_covers_its_monitor() {
+        let vm = r#"[{"fullscreen":2,"workspace":{"address":"special:vm","type":"special","name":"special:vm"}}]"#;
+        assert_eq!(covered(vm), Some(BTreeSet::from(["eDP-1".to_owned()])));
+    }
+
+    #[test]
+    fn fullscreen_on_a_hidden_workspace_covers_nothing() {
+        let hidden = r#"[{"fullscreen":2,"workspace":{"address":"special:music","type":"special","name":"special:music"}},
+                         {"fullscreen":1,"workspace":{"address":"5","id":5,"type":"normal","name":"5"}},
+                         {"fullscreen":0,"workspace":{"address":"2","id":2,"type":"normal","name":"2"}}]"#;
+        assert_eq!(covered(hidden), Some(BTreeSet::new()));
+    }
+
+    #[test]
+    fn fullscreen_on_an_active_workspace_covers_its_monitor() {
+        let game = r#"[{"fullscreen":2,"workspace":{"address":"2","id":2,"type":"normal","name":"2"}}]"#;
+        assert_eq!(covered(game), Some(BTreeSet::from(["DP-1".to_owned()])));
+    }
 
     #[test]
     fn matches_only_watched_events_and_reports_a_closed_socket() {
