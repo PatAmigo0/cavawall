@@ -904,6 +904,7 @@ impl AppState {
                     "framerate": self.framerate,
                     "framerate_from": self.framerate_from,
                     "parked": self.idle,
+                    "asleep": self.audio.asleep(),
                     "presenter": if self.link.is_some() { "hyprland plugin" } else { "surface" },
                     "plugin": self.plugin_presence.describe(self.plugin_socket.as_deref()),
                     "plugin_socket": self.plugin_socket,
@@ -1613,8 +1614,9 @@ impl AppState {
         drop(old_layer);
         // A fresh surface carries no frame callback and nothing parked. The
         // configure this commit provokes is what starts the loop, and it only
-        // draws because placed_on is set here first
-        self.idle = false;
+        // draws because placed_on is set here first. Asleep, the analysis
+        // makes no frame to park on until sound comes, so it stays parked
+        self.idle = self.audio.asleep();
         self.silent_frames = 0;
         self.frame_pending = false;
         self.redraw = false;

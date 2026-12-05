@@ -233,7 +233,8 @@ impl LayerShellHandler for AppState {
         // and drawing on the first commits a full-size frame of bars that the
         // second makes stale. tick() draws once the whole batch is in
         if self.placed_on.is_some() {
-            self.idle = false;
+            // Asleep, no frame comes to park on again
+            self.idle = self.audio.asleep();
             self.silent_frames = 0;
             self.redraw = true;
         }
