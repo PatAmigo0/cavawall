@@ -19,11 +19,12 @@ use std::time::Duration;
 /// Events that can change whether a fullscreen window is visible. Not
 /// `activewindow`: Hyprland re-sends it on every title change, about once a
 /// second from a browser tab, and focus alone cannot change the answer
-const WATCHED: [&str; 9] = [
+const WATCHED: [&str; 10] = [
     "fullscreen",
     "openwindow",
     "closewindow",
     "movewindow",
+    "moveworkspace",
     "workspace",
     "focusedmon",
     "activespecial",
@@ -119,28 +120,51 @@ pub fn read_reply(s: &mut UnixStream, raw: &mut Vec<u8>) -> Option<bool> {
 
 /// A workspace by name: special workspaces carry no id in Hyprland's IPC.
 /// An empty name is no workspace, as on a monitor with no special one open
-fn workspace<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a str> {
-    v.get(key)?.get("name")?.as_str().filter(|n| !n.is_empty())
+#[derive(serde::Deserialize)]
+struct Workspace<'a> {
+    #[serde(borrow)]
+    name: std::borrow::Cow<'a, str>,
+}
+
+/// The fields read from `j/monitors`; serde skips the rest unbuilt
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Monitor<'a> {
+    #[serde(borrow)]
+    name: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    active_workspace: Option<Workspace<'a>>,
+    #[serde(borrow)]
+    special_workspace: Option<Workspace<'a>>,
+}
+
+/// The fields read from `j/clients`
+#[derive(serde::Deserialize)]
+struct Client<'a> {
+    /// Maximized counts too: it covers the work area, bars and all
+    #[serde(default)]
+    fullscreen: i64,
+    #[serde(borrow)]
+    workspace: Option<Workspace<'a>>,
+}
+
+fn named<'w>(w: Option<&'w Workspace<'_>>) -> Option<&'w str> {
+    w.map(|w| &*w.name).filter(|n| !n.is_empty())
 }
 
 /// The covered monitors from a complete reply
 pub fn parse_covered(raw: &[u8]) -> Option<BTreeSet<String>> {
-    let mut docs = serde_json::Deserializer::from_slice(raw).into_iter::<serde_json::Value>();
-    let monitors = docs.next()?.ok()?;
-    let clients = docs.next()?.ok()?;
+    // Two documents back to back, the monitors then the clients
+    let mut docs = serde_json::Deserializer::from_slice(raw);
+    let monitors: Vec<Monitor<'_>> = serde::Deserialize::deserialize(&mut docs).ok()?;
+    let clients: Vec<Client<'_>> = serde::Deserialize::deserialize(&mut docs).ok()?;
 
-    let fullscreen_ws: Vec<&str> = clients
-        .as_array()?
-        .iter()
-        .filter(|c| c.get("fullscreen").and_then(serde_json::Value::as_i64).unwrap_or(0) != 0)
-        .filter_map(|c| workspace(c, "workspace"))
-        .collect();
+    let fullscreen_ws: Vec<&str> = clients.iter().filter(|c| c.fullscreen != 0).filter_map(|c| named(c.workspace.as_ref())).collect();
     let mut out = BTreeSet::new();
-    for m in monitors.as_array()? {
-        let Some(name) = m.get("name").and_then(serde_json::Value::as_str) else { continue };
-        let visible = [workspace(m, "activeWorkspace"), workspace(m, "specialWorkspace")];
+    for m in &monitors {
+        let visible = [named(m.active_workspace.as_ref()), named(m.special_workspace.as_ref())];
         if visible.iter().flatten().any(|w| fullscreen_ws.contains(w)) {
-            out.insert(name.to_owned());
+            out.insert(m.name.clone().into_owned());
         }
     }
     Some(out)
