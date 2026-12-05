@@ -525,26 +525,81 @@ struct Sources {
     held: Vec<OwnedFd>,
 }
 
+/// The fields every frame touches come first and in this order, so they
+/// share a few cache lines; repr(C) keeps the order as written
+#[repr(C)]
 struct AppState {
-    registry_state: RegistryState,
-    output_state: OutputState,
-    width: u32,
-    height: u32,
-    layer_shell: LayerShell,
-    layer_surface: LayerSurface,
-    surface: WlSurface,
     /// A frame has arrived since the last draw
     fresh: bool,
-    wl_egl_surface: WlEglSurface,
+    /// A frame is owed: a callback arrived or a configure changed the surface.
+    /// Drawn from `tick()`, never inside Wayland dispatch - a swap there reads
+    /// the socket and refills the queue, so dispatch never returns while
+    /// audio plays and every other source starves
+    redraw: bool,
+    /// A frame callback has been requested and not yet received
+    frame_pending: bool,
+    /// Parked: silent, not committing, waiting for audio on the idle tick
+    idle: bool,
+    /// Capture stopped while nothing can be shown
+    audio_paused: bool,
+    stalled: bool,
+    /// Next frame must declare everything: the previous heights describe a
+    /// different surface, or every pixel changed for a reason bar heights do
+    /// not capture - a new palette, a resize, coming back from parked
+    force_full_damage: bool,
+    /// The compositor's socket may wake the loop: see `wants_compositor`
+    compositor_armed: bool,
+    /// Startup-only, like the bar count: the two modes are different programs
+    /// with different uniforms and different surface geometry
+    mode: Mode,
+    /// Raw height change that moves a bar a whole pixel; smaller changes are
+    /// not drawn. Rebuilt with `damage_map`
+    pixel_step: u16,
+    /// Frames made in a row while the last drawn one's callback was still
+    /// out, and whether that has paused capture until it comes
+    unanswered: u32,
+    silent_frames: u32,
+    width: u32,
+    height: u32,
+    bar_count: u32,
+    clock: Clock,
+    /// One raw cava frame, reused. It is also the whole per-frame vertex
+    /// payload: everything else about a bar is a uniform or gl_InstanceID
+    cava_buffer: Box<[u8]>,
+    /// The frame on screen, for the damage comparison and to skip a frame
+    /// that would draw the same pixels
+    prev_frame: Box<[u8]>,
+    /// The per-bar heights, persistently mapped; None on a context too old
+    /// for it, where each frame respecifies the buffer instead
+    ring: Option<HeightRing>,
+    /// None when the driver has no swap-with-damage extension; then every frame
+    /// declares the whole surface, exactly as before
+    swap_damage: Option<SwapDamageFn>,
+    egl_display: egl::Display,
     egl_surface: egl::Surface,
+    /// Kept because event_loop.run's callback hands back only &mut AppState,
+    /// and `tick()` draws, which requests frame callbacks
+    qh: QueueHandle<Self>,
+    surface: WlSurface,
+    /// Name of the output we currently have a mapped surface on. None means
+    /// nothing is drawn: either no output has been chosen yet, or the one we
+    /// were on went away
+    placed_on: Option<String>,
+    /// Every descriptor the loop sleeps on, and when the next frame is due
+    poll: Poll,
+    /// Capture and cava's analysis, in process
+    audio: audio::Audio,
+    registry_state: RegistryState,
+    output_state: OutputState,
+    layer_shell: LayerShell,
+    layer_surface: LayerSurface,
+    wl_egl_surface: WlEglSurface,
     egl_config: egl::Config,
     egl_context: egl::Context,
-    egl_display: egl::Display,
     /// The per-instance height buffer draw() streams into. The program, vertex
     /// array and static quad need no handle: bound once at startup, never
     /// rebound. The SSBO is the other exception - the palette is re-uploaded
     height_vbo: u32,
-    bar_count: u32,
     /// Kept so the palette can be re-uploaded in place
     gradient_colors_ssbo: u32,
     /// Every palette in upload order, each already in gradient order: the
@@ -560,14 +615,6 @@ struct AppState {
     follow_colors: bool,
     /// None when neither the palette nor the bar count follows the shell
     watch: Option<scheme::Watch>,
-    /// Capture and cava's analysis, in process
-    audio: audio::Audio,
-    /// One raw cava frame, reused. It is also the whole per-frame vertex
-    /// payload: everything else about a bar is a uniform or gl_InstanceID
-    cava_buffer: Box<[u8]>,
-    /// The frame on screen, for the damage comparison and to skip a frame
-    /// that would draw the same pixels
-    prev_frame: Box<[u8]>,
     /// Bar geometry in NDC, kept so the damage map can be rebuilt on a resize
     bar_width: f32,
     bar_stride: f32,
@@ -575,24 +622,11 @@ struct AppState {
     damage_map: DamageMap,
     /// What a moved tip changes besides itself, fixed by the compiled styles
     damage_shape: DamageShape,
-    /// Raw height change that moves a bar a whole pixel; smaller changes are
-    /// not drawn. Rebuilt with `damage_map`
-    pixel_step: u16,
     /// Byte size of `heights`, for the per-frame upload. Constant, so it is not
     /// re-derived from the slice every frame
     frame_bytes: GLsizeiptr,
-    /// None when the driver has no swap-with-damage extension; then every frame
-    /// declares the whole surface, exactly as before
-    swap_damage: Option<SwapDamageFn>,
-    /// Next frame must declare everything: the previous heights describe a
-    /// different surface, or every pixel changed for a reason bar heights do
-    /// not capture - a new palette, a resize, coming back from parked
-    force_full_damage: bool,
     /// Where the row goes in bars mode
     bars_at: BarPlacement,
-    /// Startup-only, like the bar count: the two modes are different programs
-    /// with different uniforms and different surface geometry
-    mode: Mode,
     /// Which config file this instance read, for `status`, and the directory
     /// holding it and `wallpapers/`
     config_path: PathBuf,
@@ -608,13 +642,6 @@ struct AppState {
     bars_follow_shell: bool,
     /// That shared count: what a new setting in the shell is compared with
     bars_pool: u32,
-    /// A frame callback has been requested and not yet received
-    frame_pending: bool,
-    /// A frame is owed: a callback arrived or a configure changed the surface.
-    /// Drawn from `tick()`, never inside Wayland dispatch - a swap there reads
-    /// the socket and refills the queue, so dispatch never returns while
-    /// audio plays and every other source starves
-    redraw: bool,
     circle: CircleGeom,
     /// Curve mode only. Kept so the bars can be rebuilt in configure: normals
     /// are perpendicular in PIXEL space, which depends on the output's aspect
@@ -677,15 +704,11 @@ struct AppState {
     /// fragment to its texel
     reveal_size: Option<(u32, u32)>,
     reveal_map_location: gl::types::GLint,
-    /// The per-bar heights, persistently mapped; None on a context too old
-    /// for it, where each frame respecifies the buffer instead
-    ring: Option<HeightRing>,
     /// Kept because the matte tone follows the palette, which a live scheme
     /// can change under us
     matte_color_location: gl::types::GLint,
     path_scale_location: gl::types::GLint,
     path_offset_location: gl::types::GLint,
-    silent_frames: u32,
     /// Only read to restore the clear colour if a re-exec fails; it is set once
     /// at startup now rather than per frame
     background_color: [f32; 4],
@@ -705,24 +728,9 @@ struct AppState {
     hypr_busy: bool,
     hypr_again: bool,
     hypr_query: Option<std::os::unix::net::UnixStream>,
-    /// Every descriptor the loop sleeps on, and when the next frame is due
-    poll: Poll,
-    clock: Clock,
-    /// The compositor's socket may wake the loop: see `wants_compositor`
-    compositor_armed: bool,
-    /// Capture stopped while nothing can be shown
-    audio_paused: bool,
-    /// Frames made in a row while the last drawn one's callback was still
-    /// out, and whether that has paused capture until it comes
-    unanswered: u32,
-    stalled: bool,
     /// Windows from the foreign-toplevel protocol, where Hyprland's IPC is
     /// not there to ask
     toplevels: toplevel::Toplevels,
-    /// Name of the output we currently have a mapped surface on. None means
-    /// nothing is drawn: either no output has been chosen yet, or the one we
-    /// were on went away
-    placed_on: Option<String>,
     /// Logical size that surface was built for, so an unrelated output
     /// property change does not tear it down and rebuild it for nothing
     placed_size: Option<(i32, i32)>,
@@ -732,11 +740,6 @@ struct AppState {
     /// moment later - a visible flash of bars on the wrong screen at login
     startup_settled: bool,
     compositor: CompositorState,
-    /// Parked: silent, not committing, waiting for audio on the idle tick
-    idle: bool,
-    /// Kept because event_loop.run's callback hands back only &mut AppState,
-    /// and `tick()` draws, which requests frame callbacks
-    qh: QueueHandle<Self>,
     /// Same reason, for the roundtrip in clear_and_exit and reexec
     conn: Connection,
 }
