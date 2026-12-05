@@ -638,6 +638,8 @@ function touch() { geomVer++; }
 
 // ---------------------------------------------------------------- loading
 img.onload = () => {
+  // Decoded: nothing reads the blob behind the URL again
+  URL.revokeObjectURL(img.src);
   const k = Math.min(1, 2560 / img.naturalWidth);
   for (const c of [base, fx]) { c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k); }
   sizeUI();
@@ -723,13 +725,15 @@ function resolvePal(stops) {
   if (n === 1) s.push(s[0]);
   return {s, mean};
 }
-// The palette every bar without one of its own is drawn in
-let PAL = {s: [[255, 204, 128, 1], [230, 81, 0, 1]], mean: [242, 142, 64]};
+// The palette every bar without one of its own is drawn in, and its middle
+// stop for the overlay, kept here: reading --accent back forces a style pass
+let PAL = {s: [[255, 204, 128, 1], [230, 81, 0, 1]], mean: [242, 142, 64]}, ACCENT = 'rgb(242,142,64)';
 function setAccent(pal) {
   PAL = pal;
   const css = pal.s.map(s => `rgb(${s[0]},${s[1]},${s[2]})`), mid = pal.s[Math.floor(pal.s.length / 2)];
+  ACCENT = `rgb(${mid[0]},${mid[1]},${mid[2]})`;
   document.documentElement.style.setProperty('--grad', `linear-gradient(90deg,${css.join(',')})`);
-  document.documentElement.style.setProperty('--accent', `rgb(${mid[0]},${mid[1]},${mid[2]})`);
+  document.documentElement.style.setProperty('--accent', ACCENT);
 }
 // Stop i of n at t, in the renderer's order: the first stop at the base
 function stopAt(t, alphaMul, pal = PAL) {
@@ -970,7 +974,8 @@ function drawPreview(t) {
   const mix = val('bars', 'reveal'), pulse = mix > 0 && S.reveal.canvas && !!val('bars', 'reveal_pulse');
   // The x-ray pulse: every bar's shape again, at the alpha its loudness gives
   const mask = pulse ? scratch('mask') : null;
-  const maskAlpha = i => `rgba(0,0,0,${smooth(0.1, 0.8, level(i, t))})`;
+  const maskAlpha = i => smooth(0.1, 0.8, level(i, t));
+  if (mask) mask.fillStyle = '#000';
   fxx.save();
   if (S.fig === 'bars') {
     const b = band(), [x0, y0] = o2c(b.left, b.top), k = scale();
@@ -982,7 +987,7 @@ function drawPreview(t) {
       fxx.beginPath();
       for (let i = 0; i < n; i++) roundedBar(fxx, x0 + i * stride, baseY, bw, reach * level(i, t), up, radius * bw);
       fxx.fill();
-      if (mask) for (let i = 0; i < n; i++) { mask.fillStyle = maskAlpha(i); mask.beginPath(); roundedBar(mask, x0 + i * stride, baseY, bw, reach * level(i, t), up, radius * bw); mask.fill(); }
+      if (mask) for (let i = 0; i < n; i++) { mask.globalAlpha = maskAlpha(i); mask.beginPath(); roundedBar(mask, x0 + i * stride, baseY, bw, reach * level(i, t), up, radius * bw); mask.fill(); }
     }
     if (blocks > 0) {
       fxx.globalCompositeOperation = 'destination-out'; fxx.beginPath();
@@ -1012,7 +1017,7 @@ function drawPreview(t) {
     fxx.fillStyle = g; fxx.beginPath();
     for (let i = 0; i < n; i++) wedge(fxx, i);
     fxx.fill();
-    if (mask) for (let i = 0; i < n; i++) { mask.fillStyle = maskAlpha(i); mask.beginPath(); wedge(mask, i); mask.fill(); }
+    if (mask) for (let i = 0; i < n; i++) { mask.globalAlpha = maskAlpha(i); mask.beginPath(); wedge(mask, i); mask.fill(); }
     if (blocks > 0) {
       const r0 = ir * R, seg = (1 - ir) * R / blocks;
       fxx.globalCompositeOperation = 'destination-out'; fxx.beginPath();
@@ -1020,27 +1025,26 @@ function drawPreview(t) {
       fxx.fill(); fxx.globalCompositeOperation = 'source-over';
     }
   } else {
-    const {bars, run, runs, along, groups} = curveLayout(), ia = val('circle', 'inner_alpha'), oa = val('circle', 'outer_alpha');
-    const pals = S.paths.map(p => p.pal ? resolvePal(p.pal) : PAL);
+    const {groups} = curveLayout(), fills = curveFills(mirror, row), sides = mirror ? [false, true] : [false];
     for (const [key, list] of groups) {
       const layer = key ? scratch() : fxx;
       for (const [b, i] of list) {
-        const len = b.reach * level(i, t), tx = -b.ny, ty = b.nx;
-        layer.save(); layer.translate(b.x, b.y); layer.transform(tx, ty, b.nx, b.ny, 0, 0);
         // In the bar's own frame: base at 0, its normal along +y
-        for (const back of mirror ? [false, true] : [false]) {
-          if (row) layer.fillStyle = stopAt(along[i] / Math.max(1, runs.get(run(b)) - 1), undefined, pals[b.path]);
-          else layer.fillStyle = gradient(layer, 0, 0, 0, back ? -b.reach : b.reach, ia, oa, pals[b.path]);
-          layer.beginPath(); roundedBar(layer, -b.width / 2, 0, b.width, len, back, radius * b.width); layer.fill();
-          if (mask) { mask.save(); mask.setTransform(layer.getTransform()); mask.fillStyle = maskAlpha(i); mask.beginPath(); roundedBar(mask, -b.width / 2, 0, b.width, len, back, radius * b.width); mask.fill(); mask.restore(); }
+        const len = b.reach * level(i, t), r = radius * b.width;
+        layer.setTransform(-b.ny, b.nx, b.nx, b.ny, b.x, b.y);
+        if (mask) { mask.setTransform(-b.ny, b.nx, b.nx, b.ny, b.x, b.y); mask.globalAlpha = maskAlpha(i); }
+        for (const back of sides) {
+          layer.fillStyle = fills[i][back ? 1 : 0];
+          layer.beginPath(); roundedBar(layer, -b.width / 2, 0, b.width, len, back, r); layer.fill();
+          if (mask) { mask.beginPath(); roundedBar(mask, -b.width / 2, 0, b.width, len, back, r); mask.fill(); }
           if (blocks > 0) {
             layer.globalCompositeOperation = 'destination-out'; layer.beginPath();
             blockGaps(layer, -b.width / 2 - 1, b.width + 2, 0, b.reach, back, blocks);
             layer.fill(); layer.globalCompositeOperation = 'source-over';
           }
         }
-        layer.restore();
       }
+      layer.setTransform(1, 0, 0, 1, 0, 0);
       if (key) {
         layer.globalCompositeOperation = 'destination-out'; layer.fillStyle = '#000';
         for (const k of key.split(',').map(Number)) if (S.occ[k] && S.occ[k].pts.length > 1) { layer.beginPath(); occPolygon(S.occ[k], layer); layer.fill('evenodd'); }
@@ -1053,6 +1057,7 @@ function drawPreview(t) {
   if (mix > 0 && S.reveal.canvas) {
     let src = S.reveal.canvas;
     if (mask) {
+      mask.setTransform(1, 0, 0, 1, 0, 0); mask.globalAlpha = 1;
       mask.globalCompositeOperation = 'source-in'; mask.drawImage(S.reveal.canvas, 0, 0, fx.width, fx.height);
       mask.globalCompositeOperation = 'source-over'; src = mask.canvas;
     }
@@ -1075,6 +1080,22 @@ function curveLayout() {
   layoutCache = {ver: geomVer, bars, run, runs, along, groups};
   return layoutCache;
 }
+// Each curve bar's fill, out and back, which no frame changes: made again
+// when an edit, a palette or the look they are built from does
+let fillCache = {ver: -1};
+function curveFills(mirror, row) {
+  const {bars, run, runs, along} = curveLayout(), ia = val('circle', 'inner_alpha'), oa = val('circle', 'outer_alpha');
+  const look = `${val('bars', 'matte')},${val('bars', 'opacity')},${ia},${oa},${mirror},${row}`, c = fillCache;
+  if (c.ver === geomVer && c.pal === PAL && c.look === look && c.own.length === S.paths.length && S.paths.every((p, i) => p.pal === c.own[i])) return c.fills;
+  const pals = S.paths.map(p => p.pal ? resolvePal(p.pal) : PAL);
+  const fills = bars.map((b, i) => {
+    const pal = pals[b.path];
+    if (row) { const s = stopAt(along[i] / Math.max(1, runs.get(run(b)) - 1), undefined, pal); return [s, s]; }
+    return [gradient(fxx, 0, 0, 0, b.reach, ia, oa, pal), mirror ? gradient(fxx, 0, 0, 0, -b.reach, ia, oa, pal) : null];
+  });
+  fillCache = {ver: geomVer, pal: PAL, look, own: S.paths.map(p => p.pal), fills};
+  return fills;
+}
 const scratchCanvases = {};
 function scratch(name = 'layer') {
   let c = scratchCanvases[name];
@@ -1089,8 +1110,10 @@ let last = 0, raf = 0;
 function startLoop() {
   cancelAnimationFrame(raf);
   const tick = now => {
+    // Hidden, the loop ends; visibilitychange starts it again
+    if (document.hidden) { raf = 0; return; }
     raf = requestAnimationFrame(tick);
-    if (document.hidden || now - last < 33) return;
+    if (now - last < 33) return;
     last = now; drawPreview(now / 1000);
   };
   if (S.view.play) raf = requestAnimationFrame(tick); else drawPreview(0);
@@ -1125,13 +1148,13 @@ function paintUI() {
     // Handles: the sides resize, the reach edge sets the height
     for (const [x, y] of [[x0, (y0 + y1) / 2], [x1, (y0 + y1) / 2], [(x0 + x1) / 2, b.down && !b.mirror ? y1 : y0]]) handle(x, y, dot * 1.2, '#fff');
     // The baseline, where the bars stand
-    ux.strokeStyle = 'var(--accent)'; ux.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--accent');
+    ux.strokeStyle = ACCENT;
     ux.beginPath(); const by = b.mirror ? (y0 + y1) / 2 : b.down ? y0 : y1; ux.moveTo(x0, by); ux.lineTo(x1, by); ux.stroke();
   } else if (S.fig === 'circle') {
     const c = circleBox(), [x0, y0] = o2c(c.left, c.top), R = c.d / 2 * scale();
     ux.setLineDash([lw * 3, lw * 2]); ux.strokeStyle = 'rgba(255,255,255,.5)';
     ux.beginPath(); ux.arc(x0 + R, y0 + R, R, 0, 7); ux.stroke(); ux.setLineDash([]);
-    handle(x0 + R, y0 + R, dot * 1.2, '#fff'); handle(x0 + 2 * R, y0 + R, dot * 1.2, getComputedStyle(document.documentElement).getPropertyValue('--accent'));
+    handle(x0 + R, y0 + R, dot * 1.2, '#fff'); handle(x0 + 2 * R, y0 + R, dot * 1.2, ACCENT);
   } else {
     const W = base.width, H = base.height;
     // Occluders first, then paths on top
@@ -1493,8 +1516,10 @@ $('undo').onclick = undo; $('redo').onclick = redo;
 // that changed since the file was loaded, as /global wants them
 function gVal(table, key, dflt) { const v = S.g[table]?.[key]; return v ?? dflt; }
 function gSet(table, key, v) { S.g[table] = S.g[table] || {}; if (v == null) delete S.g[table][key]; else S.g[table][key] = v; }
+let g0Parsed = {from: null, was: {}};
 function globalDiff() {
-  const was = JSON.parse(S.g0 || '{}'), out = [];
+  if (g0Parsed.from !== S.g0) g0Parsed = {from: S.g0, was: JSON.parse(S.g0 || '{}')};
+  const was = g0Parsed.was, out = [];
   for (const t of ['general', 'smoothing', 'colors', 'scheme', 'notify', 'wallpaper']) {
     const a = was[t] || {}, b = S.g[t] || {};
     for (const k of new Set([...Object.keys(a), ...Object.keys(b)]))
@@ -1918,7 +1943,7 @@ function buildInspector() {
   $('pathPalChip').onclick = () => {
     snapshot(); const v = cp().pal ? null : (S.pal || globalStops());
     targets().forEach(p => { p.pal = v && v.map(c => ({...c})); });
-    refreshPathChips(); if (!S.view.play) drawPreview(0); commit();
+    refreshPathChips(); drawUI(); if (!S.view.play) drawPreview(0); commit();
   };
   const pp = document.createElement('div'); pp.id = 'pathPal'; pp.style.marginTop = '8px'; s.appendChild(pp);
   const fitRow = document.createElement('div'); fitRow.className = 'row';
@@ -2341,11 +2366,14 @@ function loadRevealSource() {
 function bakeRevealCanvas() {
   const src = S.reveal.image; if (!src || !src.naturalWidth) return;
   const w = Math.min(src.naturalWidth, Math.max(640, S.out.w)), h = Math.round(src.naturalHeight * w / src.naturalWidth);
-  const c = S.reveal.canvas && S.reveal.canvas.width === w && S.reveal.canvas.height === h ? S.reveal.canvas : document.createElement('canvas');
-  c.width = w; c.height = h;
-  const x = c.getContext('2d', {willReadFrequently: true}); x.clearRect(0, 0, w, h);
+  // Sized only when the size changes: setting it, even to the same, makes a
+  // new bitmap. No willReadFrequently: that keeps the canvas, and its filter,
+  // off the GPU for the one read a save makes
+  const c = S.reveal.canvas || (S.reveal.canvas = document.createElement('canvas'));
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+  const x = c.getContext('2d'); x.clearRect(0, 0, w, h);
   x.filter = filterString(S.reveal.filter) || 'none'; x.drawImage(src, 0, 0, w, h); x.filter = 'none';
-  S.reveal.canvas = c; if (!S.view.play) drawPreview(0);
+  if (!S.view.play) drawPreview(0);
 }
 // QOI, the format cavawall decodes: one pass, a 64-entry colour index, runs
 function encodeQoi(canvas) {
@@ -2353,7 +2381,7 @@ function encodeQoi(canvas) {
   const out = new Uint8Array(14 + w * h * 5 + 8), dv = new DataView(out.buffer);
   out.set([113, 111, 105, 102]); dv.setUint32(4, w); dv.setUint32(8, h); out[12] = 4; out[13] = 0;
   const index = new Uint32Array(64); let p = 14, run = 0, pr = 0, pg = 0, pb = 0, pa = 255;
-  const n = w * h * 4;
+  const n = w * h * 4, d = (x, y) => ((x - y + 384) & 255) - 128;
   for (let i = 0; i < n; i += 4) {
     const r = px[i], g = px[i + 1], b = px[i + 2], a = px[i + 3];
     if (r === pr && g === pg && b === pb && a === pa) { if (++run === 62 || i === n - 4) { out[p++] = 0xc0 | (run - 1); run = 0; } continue; }
@@ -2363,7 +2391,7 @@ function encodeQoi(canvas) {
     else {
       index[s] = packed;
       if (a === pa) {
-        const d = (x, y) => ((x - y + 384) & 255) - 128, dr = d(r, pr), dg = d(g, pg), db = d(b, pb), dr_dg = dr - dg, db_dg = db - dg;
+        const dr = d(r, pr), dg = d(g, pg), db = d(b, pb), dr_dg = dr - dg, db_dg = db - dg;
         if (dr > -3 && dr < 2 && dg > -3 && dg < 2 && db > -3 && db < 2) out[p++] = 0x40 | (dr + 2) << 4 | (dg + 2) << 2 | (db + 2);
         else if (dg > -33 && dg < 32 && dr_dg > -9 && dr_dg < 8 && db_dg > -9 && db_dg < 8) { out[p++] = 0x80 | (dg + 32); out[p++] = (dr_dg + 8) << 4 | (db_dg + 8); }
         else { out[p++] = 0xfe; out[p++] = r; out[p++] = g; out[p++] = b; }
@@ -2447,7 +2475,10 @@ addEventListener('beforeunload', e => { if (isDirty()) { e.preventDefault(); e.r
 // ---------------------------------------------------------------- status
 function wallpaperDirty() { return JSON.stringify(payload()) !== saved || S.reveal.changed && val('bars', 'reveal') > 0; }
 function isDirty() { return saved && (wallpaperDirty() || globalDiff().length > 0); }
-function status() {
+// Once a frame however many edits ask: the dirty check serializes the whole file
+let statusQueued = 0;
+function status() { if (!statusQueued) statusQueued = requestAnimationFrame(() => { statusQueued = 0; showStatus(); }); }
+function showStatus() {
   const dirty = isDirty();
   $('save').disabled = !dirty; $('dirty').textContent = dirty ? '● unsaved changes' : 'saved'; $('dirty').classList.toggle('on', !!dirty);
   $('undo').disabled = !hist.length; $('redo').disabled = !future.length;
@@ -2475,7 +2506,7 @@ function live(st) {
     : `cavawall · ${st.mode} · ${st.bars} bars from ${st.bars_from || '?'}${st.placed_on ? ' · ' + st.placed_on : ''}`;
 }
 function refreshLive() { fetch('/context').then(r => r.json()).then(c => { S.ctx.status = c.status; live(c.status); }).catch(() => {}); }
-setInterval(refreshLive, 10000);
+setInterval(() => { if (!document.hidden) refreshLive(); }, 10000);
 let toastT = 0;
 function toast(msg, bad) { const t = $('toast'); t.textContent = msg; t.className = 'toast show' + (bad ? ' bad' : ''); clearTimeout(toastT); toastT = setTimeout(() => t.className = 'toast', bad ? 5000 : 2600); }
 
