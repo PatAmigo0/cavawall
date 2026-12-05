@@ -68,6 +68,8 @@ namespace {
         uint64_t                    uploaded = UINT64_MAX;
         // This frame's damage inside the bars' box: x, y, w, h
         std::vector<std::array<GLint, 4>> clips;
+        // The monitor going dark or lighting up, told to cavawall
+        CHyprSignalListener               power;
     };
 
     int                 g_listen       = -1;
@@ -179,6 +181,15 @@ namespace {
     }
 
     void disconnect();
+
+    // Whether the monitor shows anything, to cavawall: capture waits while it
+    // does not. A monitor not found counts as showing, so nothing waits on it
+    void tellPower() {
+        const auto m       = target();
+        const char msg[2] = {char(cava::MSG_MONITOR), char(!m || m->m_dpmsStatus ? 1 : 0)};
+        if (g_client.socket >= 0)
+            send(g_client.socket, msg, sizeof msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+    }
 
     // Turn the client down: it hears why, then the close sends it back to its surface
     void refuse(const std::string& why) {
@@ -648,6 +659,10 @@ namespace {
         }
         c.hidden       = false;
         c.framesSource = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, c.frames, WL_EVENT_READABLE, onFrame, nullptr);
+        c.power.reset();
+        if (const auto m = target())
+            c.power = m->m_events.dpmsChanged.listen([] { tellPower(); });
+        tellPower();
         damage();
     }
 

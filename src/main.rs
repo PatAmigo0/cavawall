@@ -588,6 +588,8 @@ struct AppState {
     idle: bool,
     /// Capture stopped while nothing can be shown
     audio_paused: bool,
+    /// The plugin says its monitor is off, so capture waits
+    monitor_dark: bool,
     stalled: bool,
     /// Next frame must declare everything: the previous heights describe a
     /// different surface, or every pixel changed for a reason bar heights do
@@ -961,6 +963,7 @@ impl AppState {
                     "asleep": self.audio.asleep(),
                     "capturing": self.audio.capturing(),
                     "presenter": if self.link.is_some() { "hyprland plugin" } else { "surface" },
+                    "monitor_dark": self.monitor_dark,
                     "plugin": self.plugin_presence.describe(self.plugin_socket.as_deref()),
                     "plugin_socket": self.plugin_socket,
                     "plugin_file": self.plugin_file(),
@@ -1094,13 +1097,50 @@ impl AppState {
         }
     }
 
+    /// The plugin's socket has something: word on its monitor, or its going
+    fn plugin_heard(&mut self) {
+        let Some(link) = &self.link else { return };
+        match link.receive() {
+            plugin::Heard::Nothing => {}
+            plugin::Heard::Monitor(on) => self.monitor_shows(on),
+            plugin::Heard::Gone(why) => self.plugin_left(why),
+        }
+    }
+
+    /// The plugin's monitor went dark or lit again. Nothing it draws shows
+    /// while dark, and no frame callback says so, so capture waits here
+    fn monitor_shows(&mut self, on: bool) {
+        if self.monitor_dark != on {
+            return;
+        }
+        self.monitor_dark = !on;
+        if debug_enabled() {
+            say!("the plugin's monitor is {}", if on { "on; capture resumed" } else { "off; capture paused" });
+        }
+        if on && self.audio_paused && self.placed_on.is_some() && !self.stalled {
+            self.audio.set_active(true);
+            self.audio_paused = false;
+            self.clock.restart(Instant::now());
+        } else if !on && !self.audio_paused {
+            self.audio.set_active(false);
+            self.audio_paused = true;
+        }
+    }
+
     /// The plugin closed or was unloaded: the surface, built all along and
     /// never shown, takes over
     fn plugin_gone(&mut self) {
-        let mut why = None;
+        let why = self.link.as_ref().and_then(plugin::Link::reason);
+        self.plugin_left(why);
+    }
+
+    fn plugin_left(&mut self, why: Option<String>) {
         if let Some(link) = self.link.take() {
-            why = link.reason();
             self.poll.remove(link.fd());
+        }
+        // The surface finds a dark monitor out itself, by its frame callbacks
+        if self.monitor_dark {
+            self.monitor_shows(true);
         }
         match &why {
             Some(why) => say!("the Hyprland plugin turned the scene down ({why}); drawing on the surface"),
@@ -1194,7 +1234,7 @@ impl AppState {
                 self.on_hypr_reply();
             }
             if ready.has(Source::Plugin) {
-                self.plugin_gone();
+                self.plugin_heard();
             }
             let rides = ready.has(Source::Audio) && self.on_audio_input(now);
             if rides || (self.on_clock() && now >= self.clock.deadline()) {

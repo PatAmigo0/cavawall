@@ -5,7 +5,7 @@
 #include <cstdint>
 
 namespace cava {
-    constexpr uint32_t VERSION = 2;
+    constexpr uint32_t VERSION = 3;
 
     // Offsets are bytes from the start of the shared memory
     struct SBlob {
@@ -74,4 +74,7 @@ namespace cava {
     // The other way, plugin to cavawall: why it turns a setup down, as text,
     // just before it closes. Hyprland's log is off by default
     constexpr uint8_t MSG_REFUSED = 'R';
+    // Whether the monitor shows anything, one byte, 1 or 0: after each setup
+    // and on every change, so capture can wait while it is off
+    constexpr uint8_t MSG_MONITOR = 'M';
 }

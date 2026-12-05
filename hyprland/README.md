@@ -37,7 +37,9 @@ surface. It refuses a setup of another protocol version, whatever its
 length, one whose memory is not sealed against shrinking, and one that
 names anything outside the memory, past its bounds or smaller than GL
 reads, so a broken cavawall cannot crash the compositor. It draws only
-inside the frame's damage, as Hyprland's own elements do.
+inside the frame's damage, as Hyprland's own elements do. After each setup
+and whenever its monitor turns off or on, it sends `MSG_MONITOR`, and
+cavawall stops capture while nothing it sends could show.
 
 - Shaders are GLSL ES 3.20. Attribute 0 is the unit quad
   `[0,1, 1,1, 0,0, 1,0]` and attribute 1 one normalised u16 height per

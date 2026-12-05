@@ -12,10 +12,11 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const MSG_SETUP: u8 = b'S';
 const MSG_HIDE: u8 = b'H';
 const MSG_REFUSED: u8 = b'R';
+const MSG_MONITOR: u8 = b'M';
 const U_FLOAT: u32 = 1;
 const U_INT: u32 = 5;
 const U_UINT: u32 = 6;
@@ -415,6 +416,38 @@ impl Link {
     pub fn reason(&self) -> Option<String> {
         refusal(self.socket.as_fd())
     }
+
+    /// What the plugin said since the last look: the newest word on its
+    /// monitor, or that it went away and why
+    pub fn receive(&self) -> Heard {
+        let mut heard = Heard::Nothing;
+        let mut buf = [0u8; 4096];
+        loop {
+            // SAFETY: recv writes at most the buffer's length into it
+            let n = unsafe { libc::recv(self.socket.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+            let Ok(n) = usize::try_from(n) else {
+                // Nothing more waiting; any other error is the plugin gone
+                let e = io::Error::last_os_error();
+                return if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) { heard } else { Heard::Gone(None) };
+            };
+            match buf[..n].split_first() {
+                None => return Heard::Gone(None),
+                Some((&MSG_REFUSED, why)) => return Heard::Gone(Some(String::from_utf8_lossy(why).trim().to_owned())),
+                Some((&MSG_MONITOR, &[on])) => heard = Heard::Monitor(on != 0),
+                Some(_) => {}
+            }
+        }
+    }
+}
+
+/// What the plugin said, as `Link::receive` reads it
+#[derive(Debug, PartialEq, Eq)]
+pub enum Heard {
+    Nothing,
+    /// Its monitor shows something, or went dark
+    Monitor(bool),
+    /// It closed the connection, saying why when it refused a setup
+    Gone(Option<String>),
 }
 
 /// The text of a refusal waiting on `socket`, if one is

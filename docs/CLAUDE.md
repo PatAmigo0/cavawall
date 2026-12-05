@@ -245,17 +245,21 @@ loads the plugin there, and a test instance run with that instance's
 draws through it, switching over when the plugin loads. Kill
 the nested compositor by its own PID, never by name.
 
-- **The plugin runs inside the compositor**: every event source it adds,
-  the idle one for a deferred refusal included, is removed on disconnect,
-  or an unload leaves Hyprland calling into unmapped code. GL state it
+- **The plugin runs inside the compositor**: every event source and
+  signal listener it adds, the idle one for a deferred refusal and the
+  monitor's `dpmsChanged` included, is removed on disconnect (a member of
+  `SClient`, which disconnect resets), or an unload leaves Hyprland calling
+  into unmapped code. GL state it
   touches goes back through `SSavedState`, and `make -C hyprland lint` must
   be silent.
 - **A setup is checked before any of it is used**, as a local, and a
   refusal reaches cavawall as `MSG_REFUSED`: Hyprland's own log is off by
   default.
-- **Monitors come and go, and turn**: `hyprctl -i <sig> output create
-  headless` and `output remove <name>` test hotplug nested; a Lua rule with
-  `transform = 1` tests a rotated monitor, which the plugin refuses.
+- **Monitors come and go, turn, and go dark**: `hyprctl -i <sig> output
+  create headless` and `output remove <name>` test hotplug nested; a Lua
+  rule with `transform = 1` tests a rotated monitor, which the plugin
+  refuses; `hyprctl -i <sig> dispatch 'hl.dsp.dpms("off")'` darkens one,
+  which pauses capture until it is on again.
 
 ## The surface's alpha
 

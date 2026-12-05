@@ -1112,6 +1112,7 @@ pub(crate) fn run() {
         compositor_armed: false,
         scene_owed: false,
         audio_paused: false,
+        monitor_dark: false,
         link,
         plugin_presence,
         plugin_socket,
