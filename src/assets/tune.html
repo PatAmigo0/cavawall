@@ -990,7 +990,8 @@ function drawPreview(t) {
       if (mask) for (let i = 0; i < n; i++) { mask.globalAlpha = maskAlpha(i); mask.beginPath(); roundedBar(mask, x0 + i * stride, baseY, bw, reach * level(i, t), up, radius * bw); mask.fill(); }
     }
     if (blocks > 0) {
-      fxx.globalCompositeOperation = 'destination-out'; fxx.beginPath();
+      // Opaque, as the shader's discard is: the bar's own alpha would leave some of it
+      fxx.globalCompositeOperation = 'destination-out'; fxx.fillStyle = '#000'; fxx.beginPath();
       for (const up of sides) blockGaps(fxx, x0, W, baseY, reach, up, blocks);
       fxx.fill(); fxx.globalCompositeOperation = 'source-over';
     }
@@ -1020,7 +1021,7 @@ function drawPreview(t) {
     if (mask) for (let i = 0; i < n; i++) { mask.globalAlpha = maskAlpha(i); mask.beginPath(); wedge(mask, i); mask.fill(); }
     if (blocks > 0) {
       const r0 = ir * R, seg = (1 - ir) * R / blocks;
-      fxx.globalCompositeOperation = 'destination-out'; fxx.beginPath();
+      fxx.globalCompositeOperation = 'destination-out'; fxx.fillStyle = '#000'; fxx.beginPath();
       for (let k = 0; k < blocks; k++) { fxx.moveTo(cx + r0 + (k + 1) * seg, cy); fxx.arc(cx, cy, r0 + (k + 1) * seg, 0, 2 * Math.PI); fxx.moveTo(cx + r0 + (k + 0.75) * seg, cy); fxx.arc(cx, cy, r0 + (k + 0.75) * seg, 0, 2 * Math.PI, true); }
       fxx.fill(); fxx.globalCompositeOperation = 'source-over';
     }
@@ -1038,7 +1039,7 @@ function drawPreview(t) {
           layer.beginPath(); roundedBar(layer, -b.width / 2, 0, b.width, len, back, r); layer.fill();
           if (mask) { mask.beginPath(); roundedBar(mask, -b.width / 2, 0, b.width, len, back, r); mask.fill(); }
           if (blocks > 0) {
-            layer.globalCompositeOperation = 'destination-out'; layer.beginPath();
+            layer.globalCompositeOperation = 'destination-out'; layer.fillStyle = '#000'; layer.beginPath();
             blockGaps(layer, -b.width / 2 - 1, b.width + 2, 0, b.reach, back, blocks);
             layer.fill(); layer.globalCompositeOperation = 'source-over';
           }
