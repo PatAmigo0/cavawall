@@ -905,6 +905,7 @@ impl AppState {
                     "framerate_from": self.framerate_from,
                     "parked": self.idle,
                     "asleep": self.audio.asleep(),
+                    "capturing": self.audio.capturing(),
                     "presenter": if self.link.is_some() { "hyprland plugin" } else { "surface" },
                     "plugin": self.plugin_presence.describe(self.plugin_socket.as_deref()),
                     "plugin_socket": self.plugin_socket,
@@ -1079,7 +1080,7 @@ impl AppState {
                 Some(guard) => guard,
                 None => None,
             };
-            let deadline = (!self.audio_paused).then(|| self.clock.deadline());
+            let deadline = self.on_clock().then(|| self.clock.deadline());
             let ready = self.poll.wait(deadline).unwrap_or_else(|e| fatal!("the event loop stopped: {e}"));
             let now = Instant::now();
             // Read or let go before anything else touches the connection: a
@@ -1124,7 +1125,7 @@ impl AppState {
                 self.plugin_gone();
             }
             let rides = ready.has(Source::Audio) && self.on_audio_input(now);
-            if rides || (!self.audio_paused && now >= self.clock.deadline()) {
+            if rides || (self.on_clock() && now >= self.clock.deadline()) {
                 self.make_frame(now, &mut queue);
             }
             self.maybe_draw();
@@ -1133,6 +1134,12 @@ impl AppState {
 
     fn connection_lost(e: &str) -> ! {
         fatal!("the compositor connection failed ({e}); the compositor most likely closed");
+    }
+
+    /// Frames come on the clock: not while paused, and not asleep, when only
+    /// sound brings one
+    const fn on_clock(&self) -> bool {
+        !self.audio_paused && !self.audio.asleep()
     }
 
     /// Whether the compositor's events wake the loop rather than wait for
@@ -1167,8 +1174,7 @@ impl AppState {
             return;
         }
         self.on_audio_tick();
-        // Asleep, the analysis checks back once a second, as cava's does
-        self.clock.made(now, self.audio.asleep().then_some(Duration::from_secs(1)));
+        self.clock.made(now);
     }
 
     /// The compositor has shown nothing for `STALL`: the output is off or
@@ -1216,9 +1222,10 @@ impl AppState {
     }
 
     /// The audio source has work. True when the sound just taken carries a
-    /// frame
+    /// frame: near a due one, or asleep, the first sound that is not silence
     fn on_audio_input(&mut self, now: Instant) -> bool {
-        self.audio.dispatch() && !self.audio_paused && !self.audio.asleep() && self.clock.rides(now)
+        let sound = self.audio.dispatch().unwrap_or_else(|e| self.clear_and_exit_with(&e, 1));
+        sound && !self.audio_paused && (self.audio.asleep() || self.clock.rides(now))
     }
 
     /// A new frame is in `cava_buffer`; `loud` says whether it is over the

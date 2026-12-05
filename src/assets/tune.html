@@ -1629,7 +1629,7 @@ function buildSound() {
   const cava = section('Analysis', '', 'cava\'s, built in', host);
   gRow(cava, {t: 'general', k: 'sensitivity', label: 'Sensitivity', min: 10, max: 1000, step: 10, int: true, dflt: 100, unit: '%'});
   gChip(cava, 'Auto sensitivity', 'general', 'autosens', true, 'The level follows the music');
-  gRow(cava, {t: 'general', k: 'sleep_timer', label: 'Sleep after', min: 0, max: 30, step: 1, int: true, dflt: 0, unit: 's', hint: 'seconds of silence before the analysis sleeps; asleep it listens once a second'});
+  gRow(cava, {t: 'general', k: 'sleep_timer', label: 'Sleep after', min: 0, max: 30, step: 1, int: true, dflt: 0, unit: 's', hint: 'seconds of silence before the analysis sleeps; the first sound wakes it at once'});
   gRow(cava, {t: 'smoothing', k: 'monstercat', label: 'Monstercat', min: 0, max: 3, step: 0.1, dflt: 0, hint: 'bars lean on their neighbours'});
   gRow(cava, {t: 'smoothing', k: 'noise_reduction', label: 'Noise cut', min: 0, max: 100, step: 1, int: true, dflt: 77, hint: 'higher is smoother and slower'});
   chip(cava, 'Waves', () => !!gVal('smoothing', 'waves', 0), on => gSet('smoothing', 'waves', on ? 1 : null), 'Monstercat as waves');

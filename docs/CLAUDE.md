@@ -114,9 +114,10 @@ the frame clock's deadline.
   each a period after the last was due. A buffer landing within a quarter
   period of a due frame makes it on that wakeup; the rest come on the timer.
   Each frame takes what `cava::Engine::take` says of the queue, as cava's
-  main loop does. Asleep (`general.sleep_timer`) it checks once a second,
-  and capture runs only until `LISTEN` frames are in, since the first buffer
-  after a resume can be stale silence.
+  main loop does. Asleep (`general.sleep_timer`) there is no timer at all:
+  capture from a sink's monitor runs only while `capture::Playback` sees a
+  playback stream running, silence is dropped as it arrives, and the first
+  sound makes a frame on the spot.
 - **The compositor's events are read with each frame** (`events::sync`), not
   as they arrive. A commit draws several replies within a millisecond, and
   each would be a wakeup. The socket wakes the loop only while

@@ -189,15 +189,11 @@ impl Clock {
         self.due
     }
 
-    /// A frame was made at `now`; the next is due `every` later when `every`
-    /// is given, else a period after this one was due. Fallen a whole period
-    /// behind, the schedule starts over from `now` rather than catch up
-    pub fn made(&mut self, now: Instant, every: Option<Duration>) {
-        self.due = match every {
-            Some(every) => now + every,
-            None if self.due + self.period < now => now + self.period,
-            None => self.due + self.period,
-        };
+    /// A frame was made at `now`; the next is due a period after this one
+    /// was. Fallen a whole period behind, as after sleep, the schedule starts
+    /// over from `now` rather than catch up
+    pub fn made(&mut self, now: Instant) {
+        self.due = if self.due + self.period < now { now + self.period } else { self.due + self.period };
     }
 
     /// The next frame a period from `now`, as after a pause
@@ -230,7 +226,7 @@ mod tests {
                     continue;
                 }
             }
-            clock.made(now, None);
+            clock.made(now);
             made.push(now);
         }
         made.windows(2).map(|w| w[1] - w[0]).collect()
@@ -259,7 +255,7 @@ mod tests {
         let mut clock = Clock::new(45, start);
         assert!(!clock.rides(start + clock.period / 2), "too early");
         assert!(clock.rides(start + clock.period * 7 / 8), "within the ride");
-        clock.made(start + clock.period, None);
+        clock.made(start + clock.period);
         assert!(!clock.rides(start + clock.period + clock.period / 2));
     }
 
@@ -270,7 +266,7 @@ mod tests {
         let start = Instant::now();
         let mut clock = Clock::new(45, start);
         let now = start + Duration::from_secs(3);
-        clock.made(now, None);
+        clock.made(now);
         assert!(!clock.rides(now + clock.period / 2), "the next frame waits a period");
         assert!(clock.rides(now + clock.period));
     }

@@ -47,25 +47,21 @@ enum Source {
     Pipe { file: std::fs::File, carry: Vec<u8> },
 }
 
-/// Frames heard per second while asleep. The first buffer after capture
-/// resumes can be stale silence, so one buffer is not enough to judge by
-const LISTEN: usize = 4_096;
-
 pub struct Audio {
     source: Source,
     queue: Rc<RefCell<Queue>>,
     engine: Engine,
     /// The engine's whole frame; the bars drawn are its start
     frame: Box<[u8]>,
-    /// Capture is running. Asleep, it runs once a second for `LISTEN` frames:
-    /// enough to hear the sound that wakes it, without the sound server
-    /// waking this process for every buffer of silence
+    /// The owner wants sound: false while nothing is shown
+    active: bool,
+    /// Capture is running: while active and awake, and asleep only while
+    /// sound can come, so silence never wakes this process
     capturing: bool,
 }
 
 impl Audio {
     pub fn new(settings: Settings, source: Option<&str>) -> Result<Self, String> {
-        let engine = Engine::new(settings).map_err(|e| format!("cannot start the analysis: {e}"))?;
         let queue = Rc::new(RefCell::new(Queue::new(Engine::PENDING_CAP)));
         let source = match std::env::var_os("CAVAWALL_PCM") {
             Some(path) => {
@@ -82,8 +78,13 @@ impl Audio {
             // the frames do, and no more
             None => Source::PipeWire(Capture::new(source, settings.rate / settings.framerate.max(1), Rc::clone(&queue))?),
         };
+        Self::with(settings, source, queue)
+    }
+
+    fn with(settings: Settings, source: Source, queue: Rc<RefCell<Queue>>) -> Result<Self, String> {
+        let engine = Engine::new(settings).map_err(|e| format!("cannot start the analysis: {e}"))?;
         let frame = vec![0u8; engine.bars() * 2].into_boxed_slice();
-        Ok(Self { source, queue, engine, frame, capturing: true })
+        Ok(Self { source, queue, engine, frame, active: true, capturing: true })
     }
 
     /// A descriptor for the event loop: readable means `dispatch` has work
@@ -95,16 +96,15 @@ impl Audio {
     }
 
     /// Take what the source has ready, without blocking. True when it
-    /// brought sound
-    pub fn dispatch(&mut self) -> bool {
+    /// brought sound; asleep, only sound that is not silence, which is
+    /// dropped as it comes
+    ///
+    /// # Errors
+    /// The stream failed
+    pub fn dispatch(&mut self) -> Result<bool, String> {
         let before = self.queue.borrow().arrived;
         match &mut self.source {
-            Source::PipeWire(c) => {
-                c.dispatch();
-                if self.engine.asleep() && self.capturing && self.queue.borrow().frames.len() >= LISTEN {
-                    self.capture(false);
-                }
-            }
+            Source::PipeWire(c) => c.dispatch(),
             Source::Pipe { file, carry } => {
                 let mut buf = [0u8; 16_384];
                 loop {
@@ -124,7 +124,22 @@ impl Audio {
                 }
             }
         }
-        self.queue.borrow().arrived != before
+        let mut q = self.queue.borrow_mut();
+        if let Some(e) = q.error.take() {
+            return Err(format!("PipeWire stream failed: {e}"));
+        }
+        let brought = q.arrived != before;
+        if !self.engine.asleep() {
+            return Ok(brought);
+        }
+        let sound = q.frames.iter().any(|f| *f != [0, 0]);
+        if !sound {
+            q.frames.clear();
+        }
+        drop(q);
+        // A stream starting or stopping arrives here as well
+        self.follow();
+        Ok(sound)
     }
 
     /// The next frame into `out`, from the audio taken since the last, as
@@ -137,13 +152,12 @@ impl Audio {
             }
             q.frames.iter().all(|f| *f == [0, 0])
         };
-        // Asleep, what came in was silent: listen for the next buffer
-        if self.engine.sleeps(silent) {
+        let asleep = self.engine.sleeps(silent);
+        self.follow();
+        if asleep {
             self.queue.borrow_mut().frames.clear();
-            self.capture(true);
             return Ok(false);
         }
-        self.capture(true);
         let mut q = self.queue.borrow_mut();
         let take = self.engine.take(q.frames.len());
         self.engine.frame(&q.frames[..take], &mut self.frame);
@@ -159,10 +173,24 @@ impl Audio {
 
     /// Stop or resume capture, for a hidden or shown visualiser
     pub fn set_active(&mut self, active: bool) {
-        self.capture(active);
+        self.active = active;
+        self.follow();
     }
 
-    fn capture(&mut self, on: bool) {
+    /// Whether capture runs right now
+    pub const fn capturing(&self) -> bool {
+        self.capturing
+    }
+
+    /// Capture runs while wanted and awake, and asleep only while a stream
+    /// plays that could wake it
+    fn follow(&mut self) {
+        let on = self.active
+            && (!self.engine.asleep()
+                || match &self.source {
+                    Source::PipeWire(c) => c.may_hear(),
+                    Source::Pipe { .. } => true,
+                });
         if on != self.capturing {
             if let Source::PipeWire(c) = &self.source {
                 c.set_active(on);
@@ -175,6 +203,57 @@ impl Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+
+    /// Audio fed from a pipe, asleep after a second of silence at 10 fps,
+    /// and the pipe's writing end
+    fn asleep() -> (Audio, std::fs::File) {
+        let mut fds = [0; 2];
+        // SAFETY: two ints for pipe2 to fill
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) }, 0);
+        // SAFETY: fresh descriptors, each owned once
+        let (read, mut write) = unsafe { (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) };
+        let settings = Settings { bars: 8, framerate: 10, sleep_timer: 1, ..Settings::default() };
+        let queue = Rc::new(RefCell::new(Queue::new(Engine::PENDING_CAP)));
+        let mut audio = Audio::with(settings, Source::Pipe { file: read, carry: Vec::new() }, queue).unwrap();
+        let mut out = [0u8; 16];
+        for _ in 0..12 {
+            write.write_all(&[0u8; 4 * 480]).unwrap();
+            audio.dispatch().unwrap();
+            audio.tick(&mut out).unwrap();
+        }
+        assert!(audio.asleep());
+        (audio, write)
+    }
+
+    fn loud() -> Vec<u8> {
+        (0..480i16).flat_map(|i| ((i % 40 - 20) * 800).to_le_bytes().repeat(2)).collect()
+    }
+
+    #[test]
+    fn asleep_silence_is_dropped_and_sound_wakes_at_once() {
+        let (mut audio, mut write) = asleep();
+        write.write_all(&[0u8; 4 * 480]).unwrap();
+        assert_eq!(audio.dispatch(), Ok(false), "silence brings no frame");
+        assert!(audio.queue.borrow().frames.is_empty(), "nor is it kept");
+        write.write_all(&loud()).unwrap();
+        assert_eq!(audio.dispatch(), Ok(true), "the first sound is a frame at once");
+        assert_eq!(audio.tick(&mut [0u8; 16]), Ok(true), "and wakes the analysis");
+        assert!(!audio.asleep());
+    }
+
+    #[test]
+    fn a_hidden_visualiser_does_not_listen_in_its_sleep() {
+        let (mut audio, mut write) = asleep();
+        assert!(audio.capturing(), "a pipe can always bring sound");
+        audio.set_active(false);
+        write.write_all(&loud()).unwrap();
+        audio.dispatch().unwrap();
+        assert!(!audio.capturing());
+        audio.set_active(true);
+        assert!(audio.capturing());
+    }
 
     #[test]
     fn layout_reads_channels_as_cava_does() {

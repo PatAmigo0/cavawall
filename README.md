@@ -133,8 +133,8 @@ is built to cost nothing when it can:
 - **Styles you do not use are not compiled in.** Each is a shader variant, so
   plain bars run plain shaders.
 - **Silence parks it.** After half a second of silence nothing is drawn or
-  committed; with `sleep_timer` the analysis stops too, and capture only
-  listens for a moment once a second.
+  committed; with `sleep_timer` the analysis stops too, and capture stops
+  until PipeWire reports a stream playing. The first sound wakes it at once.
 - **Off is off.** On a wallpaper with cavawall turned off there is no surface,
   no capture and no GL context, only a process waiting for the next wallpaper.
 - **The shader compiler is not kept.** A start that had to compile its
@@ -288,7 +288,7 @@ per-wallpaper settings to `wallpapers/<key>.toml` beside it. The annotated
 | `general.on_fullscreen` | `move` off a monitor a fullscreen window covers, `pause`, or `ignore` (default); Hyprland, or any compositor with foreign-toplevel |
 | `general.channels`, `general.mono_option` | `mono` for one sweep across every bar; stereo mirrors the halves |
 | `general.audio_source` | what to capture: `<sink>.monitor` or a source; omit for the default output |
-| `general.sleep_timer` | seconds of silence before the analysis sleeps; asleep it listens once a second |
+| `general.sleep_timer` | seconds of silence before the analysis sleeps; the first sound wakes it at once |
 | `bars.amount`, `bars.gap`, `bars.max_height` | count, gap as a fraction of a bar, height |
 | `bars.left`, `bars.span`, `bars.baseline`, `bars.grow` | place the row anywhere; `grow = "down"` hangs it |
 | `bars.radius`, `bars.blocks`, `bars.mirror`, `bars.gradient` | styles |

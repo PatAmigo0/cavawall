@@ -9,6 +9,7 @@
 use pipewire as pw;
 use pw::spa;
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::rc::Rc;
 
@@ -56,6 +57,76 @@ pub struct Capture {
     _core: pw::core::CoreRc,
     stream: pw::stream::StreamRc,
     _listener: pw::stream::StreamListener<()>,
+    /// Watched only when capturing a sink's monitor
+    playback: Option<Playback>,
+}
+
+/// A node watched for its state. The listener goes first: it unhooks from
+/// the proxy, which must still exist then
+struct Watched {
+    _listener: pw::node::NodeListener,
+    _node: pw::node::Node,
+}
+
+/// The graph's playback streams, and which of them run. A sink's monitor
+/// carries nothing while none does
+struct Playback {
+    _listener: pw::registry::Listener,
+    _watched: Rc<RefCell<HashMap<u32, Watched>>>,
+    running: Rc<RefCell<HashSet<u32>>>,
+    _registry: pw::registry::RegistryRc,
+}
+
+/// A stream that plays: a player, a browser, a loopback's output side
+fn plays(props: Option<&spa::utils::dict::DictRef>) -> bool {
+    props.and_then(|p| p.get(*pw::keys::MEDIA_CLASS)).is_some_and(|class| class.starts_with("Stream/Output/Audio"))
+}
+
+impl Playback {
+    fn new(core: &pw::core::CoreRc) -> Result<Self, pw::Error> {
+        let registry = core.get_registry_rc()?;
+        let watched: Rc<RefCell<HashMap<u32, Watched>>> = Rc::default();
+        let running: Rc<RefCell<HashSet<u32>>> = Rc::default();
+        let weak = registry.downgrade();
+        let (w_add, r_add) = (Rc::clone(&watched), Rc::clone(&running));
+        let (w_gone, r_gone) = (Rc::clone(&watched), Rc::clone(&running));
+        let listener = registry
+            .add_listener_local()
+            .global(move |global| {
+                if global.type_ != pw::types::ObjectType::Node || !plays(global.props) {
+                    return;
+                }
+                let Some(registry) = weak.upgrade() else { return };
+                let Ok(node) = registry.bind::<pw::node::Node, _>(global) else { return };
+                let (id, running) = (global.id, Rc::clone(&r_add));
+                let listener = node
+                    .add_listener_local()
+                    .info(move |info| {
+                        if !info.change_mask().contains(pw::node::NodeChangeMask::STATE) {
+                            return;
+                        }
+                        // The raw state: the typed one panics on an error text
+                        // that is not UTF-8
+                        if info.as_raw().state == pw::sys::pw_node_state_PW_NODE_STATE_RUNNING {
+                            running.borrow_mut().insert(id);
+                        } else {
+                            running.borrow_mut().remove(&id);
+                        }
+                    })
+                    .register();
+                w_add.borrow_mut().insert(id, Watched { _listener: listener, _node: node });
+            })
+            .global_remove(move |id| {
+                r_gone.borrow_mut().remove(&id);
+                w_gone.borrow_mut().remove(&id);
+            })
+            .register();
+        Ok(Self { _listener: listener, _watched: watched, running, _registry: registry })
+    }
+
+    fn any_running(&self) -> bool {
+        !self.running.borrow().is_empty()
+    }
 }
 
 /// What to capture, as cava reads its `source` for the PipeWire input: unset
@@ -143,8 +214,16 @@ impl Capture {
                 &mut [pod],
             )
             .map_err(|e| err("cannot connect the stream", e))?;
+        // Unwatched, a monitor is listened to all through sleep: dearer, never deaf
+        let playback = if sink { Playback::new(&core).ok() } else { None };
 
-        Ok(Self { main_loop, _context: context, _core: core, stream, _listener: listener })
+        Ok(Self { main_loop, _context: context, _core: core, stream, _listener: listener, playback })
+    }
+
+    /// Whether sound can reach this capture now: a stream plays, or the
+    /// source is not a sink's monitor and might hear anything
+    pub fn may_hear(&self) -> bool {
+        self.playback.as_ref().is_none_or(Playback::any_running)
     }
 
     /// A duplicate of the loop's fd, for the event loop to watch: readable

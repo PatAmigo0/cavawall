@@ -705,8 +705,8 @@ pub struct GeneralConfig {
     /// What to capture: unset is the default output's monitor, a name ending
     /// in `.monitor` is that sink's monitor, anything else a source by name
     pub audio_source: Option<String>,
-    /// Seconds of silence before the analysis sleeps and capture only listens
-    /// once a second; 0 never
+    /// Seconds of silence before the analysis sleeps, until the first sound;
+    /// 0 never
     pub sleep_timer: Option<u32>,
     /// On Hyprland with cavawall's plugin loaded, it draws the bars inside the
     /// compositor's own frame; false keeps cavawall's own surface
