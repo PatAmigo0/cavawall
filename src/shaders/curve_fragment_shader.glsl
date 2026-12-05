@@ -1,4 +1,8 @@
 #version 430 core
+// This surface's own pixel; the compositor's plugin maps its framebuffer onto it
+#ifndef SURFACE_PX
+#define SURFACE_PX gl_FragCoord.xy
+#endif
 // The circle's fragment stage plus occlusion: the gradient and alpha ramp run
 // along the bar by vRadial exactly as there
 layout(std430, binding = 0) readonly buffer GradientColors {
@@ -56,7 +60,7 @@ out vec4 fragColor;
 void main() {
     // First, before any gradient work is spent on a fragment that is hidden
 #ifdef OCCLUDE
-    if ((texelFetch(Occluders, ivec2(gl_FragCoord.xy), 0).r & vMask) != 0u) {
+    if ((texelFetch(Occluders, ivec2(SURFACE_PX), 0).r & vMask) != 0u) {
         discard;
     }
 #endif
@@ -98,7 +102,7 @@ void main() {
 #else
     float reveal = RevealMix;
 #endif
-    c.rgb = mix(c.rgb, texture(Reveal, fma(gl_FragCoord.xy, RevealMap.xy, RevealMap.zw)).rgb, reveal);
+    c.rgb = mix(c.rgb, texture(Reveal, fma(SURFACE_PX, RevealMap.xy, RevealMap.zw)).rgb, reveal);
 #endif
 #ifdef ROUND
     float r = min(Radius * vSize.x, vSize.y);

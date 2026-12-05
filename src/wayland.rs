@@ -237,6 +237,7 @@ impl LayerShellHandler for AppState {
             self.silent_frames = 0;
             self.redraw = true;
         }
+        self.send_scene();
     }
 }
 

@@ -19,6 +19,7 @@ pub enum Source {
     Hypr,
     HyprQuery,
     Wake,
+    Plugin,
 }
 
 /// The sources one wait found ready

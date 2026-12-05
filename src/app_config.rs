@@ -708,6 +708,9 @@ pub struct GeneralConfig {
     /// Seconds of silence before the analysis sleeps and capture only listens
     /// once a second; 0 never
     pub sleep_timer: Option<u32>,
+    /// On Hyprland with cavawall's plugin loaded, it draws the bars inside the
+    /// compositor's own frame; false keeps cavawall's own surface
+    pub plugin: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

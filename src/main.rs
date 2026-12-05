@@ -184,6 +184,7 @@ use std::{
 mod dormant;
 mod events;
 mod hypr;
+mod plugin;
 mod audio;
 mod capture;
 mod render;
@@ -311,16 +312,21 @@ const UNIT_QUAD: [f32; 8] = [0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0];
 ///
 /// On a compile or link failure, with the driver's log. COMPILE_STATUS is
 /// checked per stage: a link log does not name the offending line
-fn build_program(mode: Mode, defines: &str) -> u32 {
-    // Two programs, one picked at startup. Mode cannot change without a
-    // re-exec, so nothing ever calls UseProgram again and the "GL state is set
-    // once" invariant holds for both
-    let (vert_src, frag_src) = match mode {
+/// The bar program's two stages for a mode
+const fn shader_sources(mode: Mode) -> (&'static str, &'static str) {
+    match mode {
         Mode::Bars => (VERTEX_SHADER_SRC, FRAGMENT_SHADER_SRC),
         Mode::Circle => (CIRCLE_VERTEX_SHADER_SRC, CIRCLE_FRAGMENT_SHADER_SRC),
         // Curve's fragment stage is the circle's plus the occluder test
         Mode::Curve => (CURVE_VERTEX_SHADER_SRC, CURVE_FRAGMENT_SHADER_SRC),
-    };
+    }
+}
+
+fn build_program(mode: Mode, defines: &str) -> u32 {
+    // Two programs, one picked at startup. Mode cannot change without a
+    // re-exec, so nothing ever calls UseProgram again and the "GL state is set
+    // once" invariant holds for both
+    let (vert_src, frag_src) = shader_sources(mode);
     link_program(&with_defines(vert_src, defines), &with_defines(frag_src, defines))
 }
 
@@ -555,6 +561,10 @@ struct AppState {
     /// Raw height change that moves a bar a whole pixel; smaller changes are
     /// not drawn. Rebuilt with `damage_map`
     pixel_step: u16,
+    /// Drawing handed to the Hyprland plugin, and the GLSL ES sources it
+    /// compiles; None draws on this process's own surface
+    link: Option<plugin::Link>,
+    es_sources: Option<(String, String)>,
     /// Frames made in a row while the last drawn one's callback was still
     /// out, and whether that has paused capture until it comes
     unanswered: u32,
@@ -769,7 +779,9 @@ impl AppState {
     ///
     /// Nothing to clear when unplaced: the surface was closed or never mapped
     fn clear_surface(&self) {
-        if self.placed_on.is_none() {
+        // The plugin clears when its socket closes, at exit; the surface was
+        // never shown
+        if self.placed_on.is_none() || self.link.is_some() {
             return;
         }
         unsafe {
@@ -882,6 +894,7 @@ impl AppState {
                     "framerate": self.framerate,
                     "framerate_from": self.framerate_from,
                     "parked": self.idle,
+                    "presenter": if self.link.is_some() { "hyprland plugin" } else { "surface" },
                     "disabled": false,
                     "curve_key": self.curve_key,
                 });
@@ -991,6 +1004,32 @@ impl AppState {
             gl::BindBufferBase(gl::SHADER_STORAGE_BUFFER, 0, self.gradient_colors_ssbo);
             gl::BindBuffer(gl::SHADER_STORAGE_BUFFER, 0);
         }
+        self.send_scene();
+    }
+
+    /// Hand the plugin what the surface would show, read back from the GL
+    /// state the surface draws with. Whenever that state changes
+    fn send_scene(&mut self) {
+        let (Some(link), Some(sources), Some(monitor)) = (&mut self.link, &self.es_sources, &self.placed_on) else { return };
+        let region = [self.surface_origin.0 as i32, self.surface_origin.1 as i32, self.width as i32, self.height as i32];
+        let mut scene = plugin::Scene::new(monitor.clone(), region, sources.clone(), self.bar_count);
+        // SAFETY: a context is current, and the program is the one linked at
+        // startup
+        unsafe { scene.capture(self.program) };
+        if let Err(e) = link.setup(&scene) {
+            say!("the Hyprland plugin went away ({e}); drawing on the surface");
+            self.plugin_gone();
+        }
+    }
+
+    /// The plugin closed or was unloaded: the surface, built all along and
+    /// never shown, takes over
+    fn plugin_gone(&mut self) {
+        if let Some(link) = self.link.take() {
+            self.poll.remove(link.fd());
+        }
+        self.force_full_damage = true;
+        self.redraw = true;
     }
 
     /// Sleep until something happens, handle it, and again, for good
@@ -1056,6 +1095,10 @@ impl AppState {
             }
             if ready.has(Source::HyprQuery) {
                 self.on_hypr_reply();
+            }
+            if ready.has(Source::Plugin) {
+                say!("the Hyprland plugin went away; drawing on the surface");
+                self.plugin_gone();
             }
             let rides = ready.has(Source::Audio) && self.on_audio_input(now);
             if rides || (!self.audio_paused && now >= self.clock.deadline()) {
@@ -1335,6 +1378,9 @@ impl AppState {
     /// Nothing can be shown: unmap the surface and stop capture, so a covered
     /// or outputless instance costs nothing until it can draw again
     fn hide(&mut self) {
+        if let Some(link) = &self.link {
+            link.hide();
+        }
         if self.placed_on.take().is_some() {
             self.surface.attach(None, 0, 0);
             self.surface.commit();
@@ -1859,6 +1905,15 @@ impl AppState {
         // is nothing to present. No commit is the saving; with no callback
         // coming, the next tick reads the next frame
         if !self.force_full_damage && !moved_visibly(&self.cava_buffer, &self.prev_frame, self.pixel_step) {
+            self.redraw = true;
+            return;
+        }
+        // The compositor draws: hand over the heights, and the next frame is
+        // owed at once, with no callback to wait for
+        if let Some(link) = &mut self.link {
+            link.frame(&self.cava_buffer);
+            std::mem::swap(&mut self.cava_buffer, &mut self.prev_frame);
+            self.force_full_damage = false;
             self.redraw = true;
             return;
         }

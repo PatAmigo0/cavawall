@@ -33,7 +33,7 @@ const WATCHED: [&str; 9] = [
 
 /// `CAVAWALL_HYPR_RUNTIME` first: a test instance runs with a private
 /// `XDG_RUNTIME_DIR` and still has to find the compositor's sockets
-fn socket_dir() -> Option<PathBuf> {
+pub(crate) fn socket_dir() -> Option<PathBuf> {
     let sig = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
     let run = std::env::var_os("CAVAWALL_HYPR_RUNTIME").or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))?;
     Some(PathBuf::from(run).join("hypr").join(sig))

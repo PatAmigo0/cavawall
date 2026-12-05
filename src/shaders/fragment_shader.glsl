@@ -1,4 +1,8 @@
 #version 430 core
+// This surface's own pixel; the compositor's plugin maps its framebuffer onto it
+#ifndef SURFACE_PX
+#define SURFACE_PX gl_FragCoord.xy
+#endif
 // readonly: nothing here writes the palette
 layout(std430, binding = 0) readonly buffer GradientColors {
     int gradient_colors_size;
@@ -69,7 +73,7 @@ void main() {
 #else
     float reveal = RevealMix;
 #endif
-    c.rgb = mix(c.rgb, texture(Reveal, fma(gl_FragCoord.xy, RevealMap.xy, RevealMap.zw)).rgb, reveal);
+    c.rgb = mix(c.rgb, texture(Reveal, fma(SURFACE_PX, RevealMap.xy, RevealMap.zw)).rgb, reveal);
 #endif
 #ifdef ROUND
     float r = min(Radius * vSize.x, vSize.y);

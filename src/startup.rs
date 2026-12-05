@@ -624,6 +624,18 @@ pub(crate) fn run() {
     }
     let compiling = heap_in_use();
     let shader_program = build_program(mode, &defines);
+    // On Hyprland with the plugin loaded, it draws and this surface is never
+    // shown; the program stays built, so the surface can take over
+    let link = (config.general.plugin != Some(false))
+        .then(|| hypr::socket_dir().map(|d| d.join(".cavawall.sock")))
+        .flatten()
+        .filter(|path| path.exists())
+        .and_then(|path| plugin::Link::connect(&path).inspect_err(|e| say!("the Hyprland plugin will not answer ({e}); drawing on the surface")).ok());
+    let es_sources = link.as_ref().map(|_| {
+        say!("drawing through the Hyprland plugin");
+        let (vertex, fragment) = shader_sources(mode);
+        (plugin::es_source(vertex, &defines, true), plugin::es_source(fragment, &defines, false))
+    });
     let mut compiler_kept = heap_in_use().saturating_sub(compiling);
     let mut quad_vbo = 0;
     let mut height_vbo = 0;
@@ -1035,6 +1047,8 @@ pub(crate) fn run() {
         clock: Clock::new(framerate, Instant::now()),
         compositor_armed: false,
         audio_paused: false,
+        link,
+        es_sources,
         unanswered: 0,
         stalled: false,
         toplevels: toplevel::Toplevels::default(),
@@ -1081,6 +1095,9 @@ pub(crate) fn run() {
             Ok(_) => say!("following fullscreen windows through foreign-toplevel"),
             Err(_) => say!("on_fullscreen is set, but the compositor offers neither Hyprland IPC nor foreign-toplevel; ignoring fullscreen windows"),
         }
+    }
+    if let Some(link) = &simple_window.link {
+        watch(link.fd(), Source::Plugin);
     }
     if let Some(events) = hypr_events {
         watch(events.as_fd(), Source::Hypr);

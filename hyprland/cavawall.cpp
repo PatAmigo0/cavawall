@@ -14,6 +14,7 @@
 
 #include <GLES3/gl32.h>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <fcntl.h>
@@ -41,10 +42,12 @@ namespace {
         bool                  hidden = false;
         // GL objects, made on the first draw after a setup, when the context is current
         bool                  built   = false;
-        GLuint                program = 0, vao = 0, heights = 0;
+        GLuint                program = 0, vao = 0, heights = 0, quad = 0;
         // The shader's `FlipY`: the framebuffer's row 0 is the top, where
         // cavawall's own surface has it at the bottom
         GLint                 flip = -1;
+        // The shader's `FragMap`: the framebuffer's pixel back to the surface's
+        GLint                 fragMap = -1;
         std::vector<GLuint>   buffers, textures;
         std::vector<uint16_t> scratch;
     };
@@ -79,7 +82,7 @@ namespace {
     // The region in global logical coordinates, which damage takes
     CBox globalBox(const PHLMONITOR& m) {
         const auto& s = g_client.setup;
-        return CBox{m->m_position.x + s.x / m->m_scale, m->m_position.y + s.y / m->m_scale, s.w / m->m_scale, s.h / m->m_scale};
+        return CBox{m->m_position.x + s.x, m->m_position.y + s.y, double(s.w), double(s.h)};
     }
 
     void damage() {
@@ -95,9 +98,11 @@ namespace {
             g_deadVaos.push_back(c.vao);
         if (c.heights)
             g_deadBuffers.push_back(c.heights);
+        if (c.quad)
+            g_deadBuffers.push_back(c.quad);
         g_deadBuffers.insert(g_deadBuffers.end(), c.buffers.begin(), c.buffers.end());
         g_deadTextures.insert(g_deadTextures.end(), c.textures.begin(), c.textures.end());
-        c.program = c.vao = c.heights = 0;
+        c.program = c.vao = c.heights = c.quad = 0;
         c.buffers.clear();
         c.textures.clear();
         c.built = false;
@@ -187,7 +192,8 @@ namespace {
                 case cava::U_UINT: glUniform1uiv(loc, u.count, reinterpret_cast<const GLuint*>(n)); break;
             }
         }
-        c.flip = glGetUniformLocation(c.program, "FlipY");
+        c.flip    = glGetUniformLocation(c.program, "FlipY");
+        c.fragMap = glGetUniformLocation(c.program, "FragMap");
         glUseProgram(prevProgram);
 
         GLint prevVao = 0, prevArray = 0;
@@ -195,6 +201,14 @@ namespace {
         glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArray);
         glGenVertexArrays(1, &c.vao);
         glBindVertexArray(c.vao);
+        // Attribute 0: the unit quad every bar is drawn from, as cavawall's
+        // shaders read it
+        static constexpr GLfloat UNIT_QUAD[8] = {0.F, 1.F, 1.F, 1.F, 0.F, 0.F, 1.F, 0.F};
+        glGenBuffers(1, &c.quad);
+        glBindBuffer(GL_ARRAY_BUFFER, c.quad);
+        glBufferData(GL_ARRAY_BUFFER, sizeof UNIT_QUAD, UNIT_QUAD, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
         glGenBuffers(1, &c.heights);
         glBindBuffer(GL_ARRAY_BUFFER, c.heights);
         glBufferData(GL_ARRAY_BUFFER, s.heights.bars * sizeof(uint16_t), nullptr, GL_DYNAMIC_DRAW);
@@ -301,14 +315,19 @@ namespace {
         glGetIntegerv(GL_SCISSOR_BOX, scissor);
 
         // The framebuffer is the monitor in pixels, row 0 at the top
-        glViewport(s.x, s.y, s.w, s.h);
+        const auto px = [&](double v) { return int(std::lround(v * m->m_scale)); };
+        const int  x = px(s.x), y = px(s.y), w = px(s.x + s.w) - x, h = px(s.y + s.h) - y;
+        glViewport(x, y, w, h);
         glEnable(GL_SCISSOR_TEST);
-        glScissor(s.x, s.y, s.w, s.h);
+        glScissor(x, y, w, h);
         glEnable(GL_BLEND);
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         glUseProgram(c.program);
         if (c.flip >= 0)
             glUniform1f(c.flip, -1.F);
+        // Surface pixels count up from its bottom left at its own scale
+        if (c.fragMap >= 0)
+            glUniform4f(c.fragMap, float(x), float(y + h), float(1.0 / m->m_scale), float(-1.0 / m->m_scale));
         glBindVertexArray(c.vao);
         glBindBuffer(GL_ARRAY_BUFFER, c.heights);
         glBufferSubData(GL_ARRAY_BUFFER, 0, s.heights.bars * sizeof(uint16_t), c.scratch.data());
@@ -363,7 +382,7 @@ namespace {
             if (!m)
                 return std::nullopt;
             const auto& s = g_client.setup;
-            return CBox{s.x / m->m_scale, s.y / m->m_scale, s.w / m->m_scale, s.h / m->m_scale};
+            return CBox{double(s.x), double(s.y), double(s.w), double(s.h)};
         }
         virtual const char* passName() override {
             return "CCavaPass";

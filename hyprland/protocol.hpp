@@ -57,7 +57,8 @@ namespace cava {
 
     struct SSetup {
         uint32_t version;
-        // The monitor to draw on, and where on it in monitor pixels from its top left
+        // The monitor to draw on, and where on it in logical pixels from its
+        // top left; drawn at the monitor's own resolution
         SBlob    monitor;
         int32_t  x, y, w, h;
         SBlob    vertex, fragment; // GLSL ES 3.20 sources
