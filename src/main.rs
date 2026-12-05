@@ -573,6 +573,9 @@ struct AppState {
     force_full_damage: bool,
     /// The compositor's socket may wake the loop: see `wants_compositor`
     compositor_armed: bool,
+    /// A configure changed the scene, which goes to the plugin once the
+    /// compositor's batch is all in
+    scene_owed: bool,
     /// Startup-only, like the bar count: the two modes are different programs
     /// with different uniforms and different surface geometry
     mode: Mode,
@@ -1091,6 +1094,11 @@ impl AppState {
             }
             if self.stalled && !self.frame_pending {
                 self.resume();
+            }
+            // Configures come in pairs; the scene goes once both are in
+            if self.scene_owed {
+                self.scene_owed = false;
+                self.send_scene();
             }
             // A frame callback dispatched just now lets a waiting frame go
             // here, not after the next wakeup
@@ -1818,7 +1826,7 @@ impl MaskPass {
             gl::VertexAttribPointer(0, 2, gl::FLOAT, gl::FALSE, stride, std::ptr::null());
             gl::EnableVertexAttribArray(1);
             // I, not the float form: the bit has to arrive as an integer
-            gl::VertexAttribIPointer(1, 1, gl::UNSIGNED_INT, stride, std::ptr::without_provenance(8));
+            gl::VertexAttribIPointer(1, 1, gl::UNSIGNED_INT, stride, std::ptr::without_provenance(std::mem::offset_of!(curve::MaskVertex, bit)));
             Self {
                 program,
                 scale_location: gl::GetUniformLocation(program, c"PathScale".as_ptr()),

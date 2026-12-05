@@ -171,8 +171,15 @@ impl Audio {
         self.engine.asleep()
     }
 
-    /// Stop or resume capture, for a hidden or shown visualiser
+    /// Stop or resume capture, for a hidden or shown visualiser. What was
+    /// queued either side of the pause is stale by the time frames resume
     pub fn set_active(&mut self, active: bool) {
+        if active != self.active {
+            self.queue.borrow_mut().frames.clear();
+            if let Source::Pipe { carry, .. } = &mut self.source {
+                carry.clear();
+            }
+        }
         self.active = active;
         self.follow();
     }
@@ -253,6 +260,7 @@ mod tests {
         assert!(!audio.capturing());
         audio.set_active(true);
         assert!(audio.capturing());
+        assert!(audio.queue.borrow().frames.is_empty(), "what came in during the pause is dropped");
     }
 
     #[test]

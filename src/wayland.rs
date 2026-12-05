@@ -53,7 +53,9 @@ impl ProvidesRegistryState for AppState {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry_state
     }
-    registry_handlers![];
+    // Outputs plugged in or out while running reach OutputState only through
+    // this list; without it OutputHandler hears of none of them
+    registry_handlers![OutputState];
 }
 
 impl CompositorHandler for AppState {
@@ -188,15 +190,11 @@ impl LayerShellHandler for AppState {
                 // than divide by one
                 let aspect = ow / oh.max(1.0);
                 gl::Uniform2f(self.aspect_location, aspect, 1.0 / aspect);
-                // Identity when the surface IS the output. The compositor is
-                // free to grant a size other than the one asked for, so the map
-                // is built from what this configure granted
-                let (scale, offset, _) = match self.curve_box {
-                    None => ([1.0, 1.0], [0.0, 0.0], [0.0, 0.0, 1.0, 1.0]),
-                    Some((left, top, _, _)) => {
-                        surface_map((ow as u32, oh as u32), (left, top, self.width, self.height))
-                    }
-                };
+                // Built from what this configure granted, which the compositor
+                // may make other than the size asked for; identity when the
+                // surface is the whole output
+                let (left, top) = self.curve_box.map_or((0, 0), |(left, top, _, _)| (left, top));
+                let (scale, offset, _) = surface_map((ow as u32, oh as u32), (left, top, self.width, self.height));
                 gl::Uniform2f(self.path_scale_location, scale[0], scale[1]);
                 gl::Uniform2f(self.path_offset_location, offset[0], offset[1]);
                 if let Some(mask) = &self.mask {
@@ -238,7 +236,8 @@ impl LayerShellHandler for AppState {
             self.silent_frames = 0;
             self.redraw = true;
         }
-        self.send_scene();
+        // Once the batch is in: the plugin rebuilds its whole scene for each one
+        self.scene_owed = true;
     }
 }
 

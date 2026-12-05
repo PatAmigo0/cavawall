@@ -44,8 +44,9 @@ out vec4 fragColor;
 void main() {
     float t = clamp(vRadial, 0.0, 1.0);
 #ifdef BLOCKS
-    // A quarter of every segment is the gap below the next one
-    if (fract(t * Blocks) > 0.75) {
+    // A quarter of every segment is the gap below the next one; held under
+    // 1, where fract would wrap the top gap back to drawn
+    if (fract(min(t, 0.99999) * Blocks) > 0.75) {
         discard;
     }
 #endif

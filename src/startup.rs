@@ -740,7 +740,11 @@ pub(crate) fn run() {
         radius: if round { radius } else { 0.0 },
         whole_bar: pulse,
     };
-    let background_color = array_from_config_color(&config.general.background_color);
+    // Premultiplied, as the compositor reads the surface
+    let background_color = {
+        let [r, g, b, a] = array_from_config_color(&config.general.background_color);
+        [r * a, g * a, b * a, a]
+    };
 
     unsafe {
         gl::GenVertexArrays(1, &raw mut vao);
@@ -897,7 +901,9 @@ pub(crate) fn run() {
             gl::Uniform1f(gl::GetUniformLocation(shader_program, c"RevealMix".as_ptr()), reveal_mix);
         }
         gl::Enable(gl::BLEND);
-        gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
+        // The compositor reads the surface as premultiplied: colour takes the
+        // fragment's alpha, and alpha adds up rather than squaring
+        gl::BlendFuncSeparate(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA, gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
         gl::ClearColor(
             background_color[0],
             background_color[1],
@@ -1104,6 +1110,7 @@ pub(crate) fn run() {
         poll,
         clock: Clock::new(framerate, Instant::now()),
         compositor_armed: false,
+        scene_owed: false,
         audio_paused: false,
         link,
         plugin_presence,

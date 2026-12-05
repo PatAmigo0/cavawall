@@ -52,8 +52,9 @@ void main() {
     float level = vLevel;
 #endif
 #ifdef BLOCKS
-    // A quarter of every segment is the gap below the next one
-    if (fract(level * Blocks) > 0.75) {
+    // A quarter of every segment is the gap below the next one; held under
+    // 1, where fract would wrap the top gap back to drawn
+    if (fract(min(level, 0.99999) * Blocks) > 0.75) {
         discard;
     }
 #endif
