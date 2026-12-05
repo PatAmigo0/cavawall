@@ -170,12 +170,12 @@ impl LayerShellHandler for AppState {
             (self.width, self.height),
             self.damage_shape,
         );
-        // A row's full-height bar spans the surface height, which is sized to
-        // it. A circle's or a curve's longest bar is not derived here, so the
-        // largest dimension bounds it: a finer step than needed, never coarser
+        // The longest full-volume bar: a change that moves it no whole pixel
+        // moves no other bar one either
         let extent = match self.mode {
             Mode::Bars => self.height,
-            _ => self.width.max(self.height).max(self.curve_output.0).max(self.curve_output.1),
+            Mode::Circle => circle_extent(self.circle.inner_radius, self.width.min(self.height)),
+            Mode::Curve => curve_extent(self.curve_bars.iter().map(|b| b.reach).fold(0.0, f32::max), self.curve_output.1),
         };
         self.pixel_step = pixel_step(extent);
         // SAFETY: a context is current; every name here was created at startup

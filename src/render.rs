@@ -274,6 +274,18 @@ pub(crate) fn pixel_step(extent_px: u32) -> u16 {
     (1.0 / (extent_px.max(1) as f32 * BAR_UNIT)).floor().clamp(1.0, f32::from(u16::MAX)) as u16
 }
 
+/// The longest full-volume bar of a curve, in pixels: `reach` is the largest
+/// bar's in output NDC, which the vertex shader halves onto the output height
+pub(crate) fn curve_extent(reach: f32, output_height_px: u32) -> u32 {
+    (reach * 0.5 * output_height_px as f32).ceil() as u32
+}
+
+/// A circle's full-volume bar, in pixels: from the hole to the rim of a
+/// square surface `size_px` across
+pub(crate) fn circle_extent(inner_radius: f32, size_px: u32) -> u32 {
+    ((1.0 - inner_radius) * 0.5 * size_px as f32).ceil() as u32
+}
+
 /// Whether drawing `frame` over the presented `prev` would change the picture
 ///
 /// cava's smoothing keeps nudging heights by a few units long after the bars

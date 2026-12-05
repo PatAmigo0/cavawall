@@ -539,6 +539,16 @@
         assert_eq!(pixel_step(0), u16::MAX);
     }
 
+    /// A curve's bars at height 0.17 reach 204 px of a 1200 px output, and a
+    /// circle's with a 35% hole 98 px of a 300 px surface: the step follows
+    /// them, not the surface
+    #[test]
+    fn the_step_follows_the_longest_bar() {
+        assert_eq!(curve_extent(0.17 * 2.0, 1200), 204);
+        assert_eq!(circle_extent(0.35, 300), 98);
+        assert!(pixel_step(curve_extent(0.34, 1200)) > 8 * pixel_step(1920), "a pixel of a curve bar is many of the surface's");
+    }
+
     /// Sub-pixel jitter is skipped; a whole pixel, or a bar reaching or
     /// leaving zero, is drawn
     #[test]

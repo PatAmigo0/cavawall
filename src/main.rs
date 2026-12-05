@@ -189,7 +189,7 @@ mod toplevel;
 mod wayland;
 
 use events::{Clock, Poll, Source};
-use render::{bar_band, damage_rects, moved_visibly, pixel_step, reveal_map, surface_map, BarPlacement, DamageMap, DamageShape};
+use render::{bar_band, circle_extent, curve_extent, damage_rects, moved_visibly, pixel_step, reveal_map, surface_map, BarPlacement, DamageMap, DamageShape};
 
 use cavawall::{app_config, control, curve, fatal, say};
 use app_config::WallpaperConfig;

@@ -156,7 +156,8 @@ the frame clock's deadline.
 - **Per frame: a 46-byte memcpy into the persistent height ring, one clear,
   one instanced draw, one swap.** The ring is `glBufferStorage` + a coherent
   persistent map (GL 4.4); the base instance picks the slot. A frame that
-  would draw the same heights is skipped entirely - no commit.
+  moves no bar a whole pixel is skipped entirely - no commit. The pixel is
+  the longest bar's (`curve_extent`, `circle_extent`), not the surface's.
 - **GL state is set once** - program, VAO, blend, textures on units 0 and 1.
   Only `MaskPass::rasterise` binds anything else, and it hands the bar program
   and VAO back.
