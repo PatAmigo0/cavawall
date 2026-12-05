@@ -70,6 +70,8 @@ namespace {
         std::vector<std::array<GLint, 4>> clips;
         // The monitor going dark or lighting up, told to cavawall
         CHyprSignalListener               power;
+        // The sources the program was built from, to keep it by
+        std::string                       vertexSrc, fragmentSrc;
     };
 
     int                 g_listen       = -1;
@@ -79,6 +81,13 @@ namespace {
     // GL objects of a client that left, deleted on the next draw
     std::vector<GLuint> g_deadPrograms, g_deadBuffers, g_deadTextures, g_deadVaos;
     CHyprSignalListener g_render;
+    // The last client's program and the sources it came from: a setup with
+    // the same sources, as a theme change sends, takes it instead of
+    // compiling again inside Hyprland's frame
+    struct SKept {
+        std::string vertex, fragment;
+        GLuint      program = 0;
+    } g_kept;
 
     // `count` Ts at `offset` in the memory, or null where they would not fit
     // or would sit misaligned
@@ -160,8 +169,15 @@ namespace {
 
     void retire() {
         auto& c = g_client;
-        if (c.program)
+        if (c.program && !c.vertexSrc.empty()) {
+            if (g_kept.program)
+                g_deadPrograms.push_back(g_kept.program);
+            g_kept = {.vertex = std::move(c.vertexSrc), .fragment = std::move(c.fragmentSrc), .program = c.program};
+        } else if (c.program) {
             g_deadPrograms.push_back(c.program);
+        }
+        c.vertexSrc.clear();
+        c.fragmentSrc.clear();
         if (c.vao)
             g_deadVaos.push_back(c.vao);
         if (c.heights)
@@ -273,12 +289,19 @@ namespace {
         return s;
     }
 
-    // Everything the setup describes, as GL objects. False when it cannot be drawn
-    bool build() {
-        auto&        c  = g_client;
-        const auto&  s  = c.setup;
-        const GLuint vs = compile(GL_VERTEX_SHADER, text(s.vertex));
-        const GLuint fs = compile(GL_FRAGMENT_SHADER, text(s.fragment));
+    // The setup's program: the kept one when the sources match, else compiled
+    // and linked. False when it does not build
+    bool program() {
+        auto&             c = g_client;
+        const std::string vsrc = text(c.setup.vertex), fsrc = text(c.setup.fragment);
+        if (g_kept.program && g_kept.vertex == vsrc && g_kept.fragment == fsrc) {
+            c.program = std::exchange(g_kept.program, 0);
+            c.vertexSrc = vsrc;
+            c.fragmentSrc = fsrc;
+            return true;
+        }
+        const GLuint vs = compile(GL_VERTEX_SHADER, vsrc);
+        const GLuint fs = compile(GL_FRAGMENT_SHADER, fsrc);
         if (!vs || !fs) {
             // Either may have compiled; deleting 0 does nothing
             glDeleteShader(vs);
@@ -299,6 +322,17 @@ namespace {
             g_buildError = std::format("link: {}", log);
             return false;
         }
+        c.vertexSrc   = vsrc;
+        c.fragmentSrc = fsrc;
+        return true;
+    }
+
+    // Everything the setup describes, as GL objects. False when it cannot be drawn
+    bool build() {
+        auto&       c = g_client;
+        const auto& s = c.setup;
+        if (!program())
+            return false;
         GLint prevProgram = 0;
         glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
         glUseProgram(c.program);
@@ -785,6 +819,8 @@ APICALL EXPORT void PLUGIN_EXIT() {
     if (g_client.socket >= 0)
         disconnect();
     // No frame draws after this to delete them in
+    if (g_kept.program)
+        g_deadPrograms.push_back(std::exchange(g_kept.program, 0));
     if (Render::GL::g_pHyprOpenGL) {
         Render::GL::g_pHyprOpenGL->makeEGLCurrent();
         sweep();
