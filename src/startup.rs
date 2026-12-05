@@ -917,6 +917,12 @@ pub(crate) fn run() {
         gl::Finish();
     }
     compiler_kept += heap_in_use().saturating_sub(compiling);
+    // Nothing compiles from here on. Mesa frees its GLSL built-ins on this,
+    // 5.7 MB of heap that stayed for the whole run
+    let compiled = heap_in_use();
+    // SAFETY: a context is current; the call is only a hint to the driver
+    unsafe { gl::ReleaseShaderCompiler() };
+    compiler_kept = compiler_kept.saturating_sub(compiled.saturating_sub(heap_in_use()));
     // A GPU driver keeps its shader compiler in memory once it has run: 46 MB
     // of heap and 14 MB mapped on NVIDIA, against 11 MB of anonymous memory in
     // all for a start whose programs came from the driver's shader cache. A

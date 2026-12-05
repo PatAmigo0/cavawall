@@ -181,6 +181,9 @@ the frame clock's deadline.
 - The never-presented draw at startup is what makes that work: NVIDIA
   compiles again at a program's first draw, for the state it draws under,
   and the mask program gets one too.
+- `glReleaseShaderCompiler` follows that draw: Mesa frees its GLSL built-ins
+  there, 5.7 MB of heap. Nothing compiles later; a shader that did would
+  still build, with the built-ins loaded again.
 - `exec_self` marks every descriptor close-on-exec first. The GPU driver
   opens a render node without O_CLOEXEC, so each re-exec carried one more.
 - A wallpaper with `disabled = true` runs `dormant::run`: no capture, no EGL,
