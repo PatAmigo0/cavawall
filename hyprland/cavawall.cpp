@@ -7,13 +7,16 @@
 #include <hyprland/src/Compositor.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/Context.hpp>
+#include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/pass/PassElement.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/state/MonitorState.hpp>
 
 #include <GLES3/gl32.h>
-#include <atomic>
+#include <algorithm>
+#include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -31,25 +34,37 @@
 namespace {
     HANDLE PHANDLE = nullptr;
 
+    // What a setup may ask for: far past what cavawall sends, and small enough
+    // that no size worked out from them can overflow
+    constexpr uint32_t MAX_SLOTS = 16, MAX_BARS = 1 << 14, MAX_SIDE = 1 << 14, MAX_VALUES = 1024;
+    constexpr uint32_t MAX_UNIFORMS = 256, MAX_BUFFERS = 16, MAX_TEXTURES = 16;
+
     struct SClient {
-        int                   socket = -1, frames = -1;
-        wl_event_source*      socketSource = nullptr;
-        wl_event_source*      framesSource = nullptr;
-        const uint8_t*        shm          = nullptr;
-        size_t                shmSize      = 0;
-        cava::SSetup          setup        = {};
-        std::string           monitor;
-        bool                  hidden = false;
+        int                         socket = -1, frames = -1;
+        wl_event_source*            socketSource = nullptr;
+        wl_event_source*            framesSource = nullptr;
+        const uint8_t*              shm          = nullptr;
+        size_t                      shmSize      = 0;
+        cava::SSetup                setup        = {};
+        // The setup's lists, copied out once checked: cavawall can still write
+        // the memory they came from
+        std::vector<cava::SUniform> uniformDescs;
+        std::vector<cava::SBuffer>  bufferDescs;
+        std::vector<cava::STexture> textureDescs;
+        std::string                 monitor;
+        bool                        hidden = false;
         // GL objects, made on the first draw after a setup, when the context is current
-        bool                  built   = false;
-        GLuint                program = 0, vao = 0, heights = 0, quad = 0;
-        // The shader's `FlipY`: the framebuffer's row 0 is the top, where
-        // cavawall's own surface has it at the bottom
-        GLint                 flip = -1;
-        // The shader's `FragMap`: the framebuffer's pixel back to the surface's
-        GLint                 fragMap = -1;
-        std::vector<GLuint>   buffers, textures;
-        std::vector<uint16_t> scratch;
+        bool                        built   = false;
+        GLuint                      program = 0, vao = 0, heights = 0, quad = 0;
+        std::vector<GLuint>         buffers, textures;
+        // The shader's `FragMap`, the framebuffer's pixel back to the surface's,
+        // and what it was last set to
+        GLint                       fragMap = -1;
+        std::array<float, 4>        fragMapSet = {};
+        // The heights slot last sent to GL, so a frame of other damage sends none
+        uint64_t                    uploaded = UINT64_MAX;
+        // This frame's damage inside the bars' box: x, y, w, h
+        std::vector<std::array<GLint, 4>> clips;
     };
 
     int                 g_listen       = -1;
@@ -62,11 +77,14 @@ namespace {
     std::vector<GLuint> g_deadPrograms, g_deadBuffers, g_deadTextures, g_deadVaos;
     CHyprSignalListener g_render;
 
+    // `count` Ts at `offset` in the memory, or null where they would not fit
+    // or would sit misaligned
     template <typename T>
-    const T* at(uint32_t offset, size_t count = 1) {
-        if (!g_client.shm || offset + sizeof(T) * count > g_client.shmSize)
+    const T* at(size_t offset, size_t count = 1) {
+        const auto& c = g_client;
+        if (!c.shm || offset % alignof(T) != 0 || offset > c.shmSize || count > (c.shmSize - offset) / sizeof(T))
             return nullptr;
-        return reinterpret_cast<const T*>(g_client.shm + offset);
+        return reinterpret_cast<const T*>(c.shm + offset);
     }
 
     std::string text(const cava::SBlob& b) {
@@ -86,14 +104,16 @@ namespace {
         return 0;
     }
 
-    // Everything the setup points at lies inside the memory and is as large as
-    // GL will read, so a bad setup is refused before a draw reads past it
+    // Everything the setup points at lies inside the memory, within bounds and
+    // as large as GL will read, so a bad setup is refused before a draw reads past it
     bool sane(const cava::SSetup& s) {
         const auto& h = s.heights;
-        if (h.slots == 0 || h.bars == 0 || h.sequence % alignof(uint64_t) != 0 || !at<uint64_t>(h.sequence) ||
+        if (h.slots == 0 || h.slots > MAX_SLOTS || h.bars == 0 || h.bars > MAX_BARS || !at<uint64_t>(h.sequence) ||
             !at<uint16_t>(h.offset, size_t(h.slots) * h.bars))
             return false;
-        if (!fits(s.monitor) || !fits(s.vertex) || !fits(s.fragment))
+        if (s.w <= 0 || s.h <= 0 || !fits(s.monitor) || !fits(s.vertex) || !fits(s.fragment))
+            return false;
+        if (s.uniforms > MAX_UNIFORMS || s.buffers > MAX_BUFFERS || s.textures > MAX_TEXTURES)
             return false;
         const auto* uniforms = at<cava::SUniform>(s.uniformsAt, s.uniforms);
         const auto* buffers  = at<cava::SBuffer>(s.buffersAt, s.buffers);
@@ -101,15 +121,16 @@ namespace {
         if ((s.uniforms && !uniforms) || (s.buffers && !buffers) || (s.textures && !textures))
             return false;
         for (uint32_t i = 0; i < s.uniforms; i++)
-            if (!fits(uniforms[i].name) || !at<uint32_t>(uniforms[i].values.offset, uniforms[i].count))
+            if (!fits(uniforms[i].name) || uniforms[i].count > MAX_VALUES || !at<uint32_t>(uniforms[i].values.offset, uniforms[i].count))
                 return false;
         for (uint32_t i = 0; i < s.buffers; i++)
-            if (!fits(buffers[i].data))
+            if (buffers[i].binding >= MAX_BUFFERS || !fits(buffers[i].data))
                 return false;
         for (uint32_t i = 0; i < s.textures; i++) {
             const auto&  t     = textures[i];
             const size_t texel = texelBytes(t.format);
-            if (texel == 0 || !fits(t.data) || t.data.length < size_t(t.width) * t.height * texel)
+            if (texel == 0 || t.unit >= MAX_TEXTURES || t.width == 0 || t.width > MAX_SIDE || t.height == 0 || t.height > MAX_SIDE || !fits(t.data) ||
+                t.data.length < size_t(t.width) * t.height * texel)
                 return false;
         }
         return true;
@@ -151,6 +172,21 @@ namespace {
         c.built = false;
     }
 
+    bool leftovers() {
+        return !g_deadPrograms.empty() || !g_deadBuffers.empty() || !g_deadTextures.empty() || !g_deadVaos.empty();
+    }
+
+    void disconnect();
+
+    // Turn the client down: it hears why, then the close sends it back to its surface
+    void refuse(const std::string& why) {
+        Log::logger->log(Log::ERR, std::format("[cavawall] setup refused: {}; cavawall draws on its own surface", why));
+        const std::string msg = char(cava::MSG_REFUSED) + why;
+        if (g_client.socket >= 0)
+            send(g_client.socket, msg.data(), msg.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+        disconnect();
+    }
+
     void disconnect() {
         auto& c = g_client;
         damage();
@@ -168,13 +204,21 @@ namespace {
         c = SClient{};
     }
 
-    int onFrame(int fd, uint32_t, void*) {
+    int onFrame(int fd, uint32_t mask, void*) {
+        if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
+            disconnect();
+            return 0;
+        }
+        // Non-blocking since the setup, so this drains and stops
         uint64_t n = 0;
         while (read(fd, &n, sizeof n) == sizeof n) {}
         g_client.hidden = false;
         damage();
         return 0;
     }
+
+    // Why the last build failed, for the client to hear
+    std::string g_buildError;
 
     GLuint compile(GLenum kind, const std::string& src) {
         const GLuint s   = glCreateShader(kind);
@@ -186,7 +230,7 @@ namespace {
         if (!ok) {
             char log[2048] = {};
             glGetShaderInfoLog(s, sizeof log, nullptr, log);
-            Log::logger->log(Log::ERR, std::format("[cavawall] shader: {}", log));
+            g_buildError = std::format("{} shader: {}", kind == GL_VERTEX_SHADER ? "vertex" : "fragment", log);
             glDeleteShader(s);
             return 0;
         }
@@ -199,8 +243,12 @@ namespace {
         const auto&  s  = c.setup;
         const GLuint vs = compile(GL_VERTEX_SHADER, text(s.vertex));
         const GLuint fs = compile(GL_FRAGMENT_SHADER, text(s.fragment));
-        if (!vs || !fs)
+        if (!vs || !fs) {
+            // Either may have compiled; deleting 0 does nothing
+            glDeleteShader(vs);
+            glDeleteShader(fs);
             return false;
+        }
         c.program = glCreateProgram();
         glAttachShader(c.program, vs);
         glAttachShader(c.program, fs);
@@ -212,15 +260,13 @@ namespace {
         if (!linked) {
             char log[2048] = {};
             glGetProgramInfoLog(c.program, sizeof log, nullptr, log);
-            Log::logger->log(Log::ERR, std::format("[cavawall] link: {}", log));
+            g_buildError = std::format("link: {}", log);
             return false;
         }
         GLint prevProgram = 0;
         glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
         glUseProgram(c.program);
-        const auto* uniforms = at<cava::SUniform>(s.uniformsAt, s.uniforms);
-        for (uint32_t i = 0; uniforms && i < s.uniforms; i++) {
-            const auto& u   = uniforms[i];
+        for (const auto& u : c.uniformDescs) {
             const GLint loc = glGetUniformLocation(c.program, text(u.name).c_str());
             if (loc < 0)
                 continue;
@@ -235,8 +281,11 @@ namespace {
                 case cava::U_UINT: glUniform1uiv(loc, u.count, reinterpret_cast<const GLuint*>(n)); break;
             }
         }
-        c.flip    = glGetUniformLocation(c.program, "FlipY");
-        c.fragMap = glGetUniformLocation(c.program, "FragMap");
+        // The framebuffer's row 0 is the top, where cavawall's own surface has it at the bottom
+        if (const GLint flip = glGetUniformLocation(c.program, "FlipY"); flip >= 0)
+            glUniform1f(flip, -1.F);
+        c.fragMap    = glGetUniformLocation(c.program, "FragMap");
+        c.fragMapSet = {};
         glUseProgram(prevProgram);
 
         GLint prevVao = 0, prevArray = 0;
@@ -254,31 +303,29 @@ namespace {
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
         glGenBuffers(1, &c.heights);
         glBindBuffer(GL_ARRAY_BUFFER, c.heights);
-        glBufferData(GL_ARRAY_BUFFER, s.heights.bars * sizeof(uint16_t), nullptr, GL_DYNAMIC_DRAW);
+        glBufferData(GL_ARRAY_BUFFER, s.heights.bars * sizeof(uint16_t), nullptr, GL_STREAM_DRAW);
         // One normalised height per instance, at location 1 as cavawall's shaders read it
         glEnableVertexAttribArray(1);
         glVertexAttribPointer(1, 1, GL_UNSIGNED_SHORT, GL_TRUE, 0, nullptr);
         glVertexAttribDivisor(1, 1);
         glBindVertexArray(prevVao);
         glBindBuffer(GL_ARRAY_BUFFER, prevArray);
+        c.uploaded = UINT64_MAX;
 
         GLint prevStorage = 0;
         glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &prevStorage);
-        const auto* buffers = at<cava::SBuffer>(s.buffersAt, s.buffers);
-        for (uint32_t i = 0; buffers && i < s.buffers; i++) {
+        for (const auto& d : c.bufferDescs) {
             GLuint b = 0;
             glGenBuffers(1, &b);
             glBindBuffer(GL_SHADER_STORAGE_BUFFER, b);
-            glBufferData(GL_SHADER_STORAGE_BUFFER, buffers[i].data.length, at<uint8_t>(buffers[i].data.offset, buffers[i].data.length), GL_STATIC_DRAW);
+            glBufferData(GL_SHADER_STORAGE_BUFFER, d.data.length, at<uint8_t>(d.data.offset, d.data.length), GL_STATIC_DRAW);
             c.buffers.push_back(b);
         }
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, prevStorage);
 
         GLint prevUnit = 0;
         glGetIntegerv(GL_ACTIVE_TEXTURE, &prevUnit);
-        const auto* textures = at<cava::STexture>(s.texturesAt, s.textures);
-        for (uint32_t i = 0; textures && i < s.textures; i++) {
-            const auto& t = textures[i];
+        for (const auto& t : c.textureDescs) {
             glActiveTexture(GL_TEXTURE0 + t.unit);
             GLint prevTex = 0;
             glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
@@ -300,7 +347,6 @@ namespace {
             c.textures.push_back(tex);
         }
         glActiveTexture(prevUnit);
-        c.scratch.resize(s.heights.bars);
         return true;
     }
 
@@ -319,7 +365,7 @@ namespace {
         g_deadVaos.clear();
     }
 
-    void drawBars(const PHLMONITOR& m) {
+    void drawBars(const PHLMONITOR& m, const CRegion& frameDamage) {
         auto&       c = g_client;
         const auto& s = c.setup;
         if (!c.built) {
@@ -327,13 +373,12 @@ namespace {
             if (!build()) {
                 retire();
                 c.built = true; // a setup that does not build is not tried every frame
-                Log::logger->log(Log::ERR, "[cavawall] the scene did not build; cavawall draws on its own surface");
                 // Not mid-frame: the close damages and removes event sources
                 wl_event_loop_add_idle(
                     g_pCompositor->m_wlEventLoop,
                     [](void* generation) {
                         if (reinterpret_cast<uintptr_t>(generation) == g_generation && g_client.socket >= 0)
-                            disconnect();
+                            refuse("the scene did not build: " + g_buildError);
                     },
                     reinterpret_cast<void*>(g_generation)); // NOLINT(performance-no-int-to-ptr): a number, never dereferenced
                 return;
@@ -341,17 +386,29 @@ namespace {
         }
         if (!c.program)
             return;
+
+        // The framebuffer is the monitor in pixels, row 0 at the top
+        const auto px = [&](double v) { return int(std::lround(v * m->m_scale)); };
+        const int  x = px(s.x), y = px(s.y), w = px(s.x + s.w) - x, h = px(s.y + s.h) - y;
+        // Only the frame's damage is redrawn: bars drawn past it would land on
+        // what stays from the last frame, windows above them included
+        c.clips.clear();
+        frameDamage.forEachRect([&](const pixman_box32_t& r) {
+            const int x0 = std::max<int>(r.x1, x), y0 = std::max<int>(r.y1, y);
+            const int x1 = std::min<int>(r.x2, x + w), y1 = std::min<int>(r.y2, y + h);
+            if (x0 < x1 && y0 < y1)
+                c.clips.push_back({x0, y0, x1 - x0, y1 - y0});
+        });
+        if (c.clips.empty())
+            return;
+
         // The newest heights: the slot whose number is in `sequence`
-        const auto* seq = at<std::atomic<uint64_t>>(s.heights.sequence);
+        const auto* seq = at<uint64_t>(s.heights.sequence);
         if (!seq)
             return;
-        const uint64_t newest = seq->load(std::memory_order_acquire);
-        const auto*    slot   = at<uint16_t>(s.heights.offset + (newest % s.heights.slots) * s.heights.bars * sizeof(uint16_t), s.heights.bars);
-        if (!slot)
-            return;
-        std::memcpy(c.scratch.data(), slot, s.heights.bars * sizeof(uint16_t));
+        const uint64_t newest = __atomic_load_n(seq, __ATOMIC_ACQUIRE);
 
-        GLint prev[16] = {};
+        GLint prev[8] = {};
         GLint viewport[4], scissor[4];
         glGetIntegerv(GL_CURRENT_PROGRAM, &prev[0]);
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev[1]);
@@ -365,36 +422,42 @@ namespace {
         glGetIntegerv(GL_VIEWPORT, viewport);
         glGetIntegerv(GL_SCISSOR_BOX, scissor);
 
-        // The framebuffer is the monitor in pixels, row 0 at the top
-        const auto px = [&](double v) { return int(std::lround(v * m->m_scale)); };
-        const int  x = px(s.x), y = px(s.y), w = px(s.x + s.w) - x, h = px(s.y + s.h) - y;
         glViewport(x, y, w, h);
-        glEnable(GL_SCISSOR_TEST);
-        glScissor(x, y, w, h);
         glEnable(GL_BLEND);
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         glUseProgram(c.program);
-        if (c.flip >= 0)
-            glUniform1f(c.flip, -1.F);
         // Surface pixels count up from its bottom left at its own scale
-        if (c.fragMap >= 0)
-            glUniform4f(c.fragMap, float(x), float(y + h), float(1.0 / m->m_scale), float(-1.0 / m->m_scale));
+        const std::array<float, 4> fragMap = {float(x), float(y + h), float(1.0 / m->m_scale), float(-1.0 / m->m_scale)};
+        if (c.fragMap >= 0 && fragMap != c.fragMapSet) {
+            glUniform4f(c.fragMap, fragMap[0], fragMap[1], fragMap[2], fragMap[3]);
+            c.fragMapSet = fragMap;
+        }
         glBindVertexArray(c.vao);
         glBindBuffer(GL_ARRAY_BUFFER, c.heights);
-        glBufferSubData(GL_ARRAY_BUFFER, 0, s.heights.bars * sizeof(uint16_t), c.scratch.data());
-        const auto* buffers = at<cava::SBuffer>(s.buffersAt, s.buffers);
-        for (size_t i = 0; buffers && i < c.buffers.size(); i++)
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, buffers[i].binding, c.buffers[i]);
-        const auto* textures = at<cava::STexture>(s.texturesAt, s.textures);
-        std::vector<GLint> prevTex(c.textures.size());
-        for (size_t i = 0; textures && i < c.textures.size(); i++) {
-            glActiveTexture(GL_TEXTURE0 + textures[i].unit);
+        if (newest != c.uploaded) {
+            const size_t bytes = s.heights.bars * sizeof(uint16_t);
+            const auto*  slot  = at<uint16_t>(size_t(s.heights.offset) + size_t(newest % s.heights.slots) * bytes, s.heights.bars);
+            if (slot) {
+                // A whole new store: GL need not wait for a draw still reading the last
+                glBufferData(GL_ARRAY_BUFFER, bytes, slot, GL_STREAM_DRAW);
+                c.uploaded = newest;
+            }
+        }
+        for (size_t i = 0; i < c.buffers.size(); i++)
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, c.bufferDescs[i].binding, c.buffers[i]);
+        std::array<GLint, MAX_TEXTURES> prevTex = {};
+        for (size_t i = 0; i < c.textures.size(); i++) {
+            glActiveTexture(GL_TEXTURE0 + c.textureDescs[i].unit);
             glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex[i]);
             glBindTexture(GL_TEXTURE_2D, c.textures[i]);
         }
-        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, s.heights.bars);
-        for (size_t i = 0; textures && i < c.textures.size(); i++) {
-            glActiveTexture(GL_TEXTURE0 + textures[i].unit);
+        glEnable(GL_SCISSOR_TEST);
+        for (const auto& r : c.clips) {
+            glScissor(r[0], r[1], r[2], r[3]);
+            glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, s.heights.bars);
+        }
+        for (size_t i = 0; i < c.textures.size(); i++) {
+            glActiveTexture(GL_TEXTURE0 + c.textureDescs[i].unit);
             glBindTexture(GL_TEXTURE_2D, prevTex[i]);
         }
 
@@ -413,13 +476,14 @@ namespace {
 
     class CCavaPass : public IPassElement {
       public:
+        // With no monitor it only deletes what a client that left had in GL
         explicit CCavaPass(const PHLMONITOR& m) : m_monitor(m) {}
         ~CCavaPass() override = default;
 
-        std::vector<UP<IPassElement>> draw(Render::CRenderContext&) override {
+        std::vector<UP<IPassElement>> draw(Render::CRenderContext& ctx) override {
             sweep();
             if (const auto m = m_monitor.lock())
-                drawBars(m);
+                drawBars(m, ctx.m_data.damage);
             return {};
         }
         bool needsLiveBlur(Render::CRenderContext&) override {
@@ -446,6 +510,20 @@ namespace {
         PHLMONITORREF m_monitor;
     };
 
+    // Why a mapped setup cannot be drawn, or empty when it can
+    std::string refusal(int memfd) {
+        const auto& s = g_client.setup;
+        if (s.version != cava::VERSION)
+            return std::format("protocol version {}, this plugin speaks {}", s.version, cava::VERSION);
+        // A read past the end of memory that shrank under the mapping is a SIGBUS in the compositor
+        const int seals = fcntl(memfd, F_GET_SEALS);
+        if (seals < 0 || !(seals & F_SEAL_SHRINK))
+            return "the memory is not sealed against shrinking";
+        if (!sane(s))
+            return "a part of it lies outside the memory or out of bounds";
+        return {};
+    }
+
     void onSetup(const uint8_t* msg, size_t len, const std::vector<int>& fds) {
         auto& c = g_client;
         if (len < 1 + sizeof(cava::SSetup) || fds.size() < 2) {
@@ -457,6 +535,7 @@ namespace {
         retire();
         if (c.framesSource)
             wl_event_source_remove(c.framesSource);
+        c.framesSource = nullptr;
         if (c.frames >= 0)
             close(c.frames);
         if (c.shm)
@@ -466,23 +545,34 @@ namespace {
         struct stat st    = {};
         const bool  sized = fstat(fds[0], &st) == 0 && st.st_size > 0;
         const void* map   = sized ? mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, fds[0], 0) : MAP_FAILED;
-        close(fds[0]);
-        c.frames = fds[1];
+        c.frames          = fds[1];
         for (size_t i = 2; i < fds.size(); i++)
             close(fds[i]);
         if (map != MAP_FAILED) {
             c.shm     = static_cast<const uint8_t*>(map);
             c.shmSize = st.st_size;
         }
-        if (map == MAP_FAILED || c.setup.version != cava::VERSION || !sane(c.setup)) {
-            Log::logger->log(Log::ERR,
-                             std::format("[cavawall] setup refused: version {}, unmapped memory or a part outside it; cavawall draws on its own surface", c.setup.version));
-            // Closing is how cavawall hears no: it goes back to its surface
-            disconnect();
+        // The frames are drained in a loop, which must never block the compositor
+        const int   flags = fcntl(c.frames, F_GETFL);
+        std::string why;
+        if (map == MAP_FAILED)
+            why = "the memory did not map";
+        else if (flags < 0 || fcntl(c.frames, F_SETFL, flags | O_NONBLOCK) < 0)
+            why = "the frame descriptor cannot be made non-blocking";
+        else
+            why = refusal(fds[0]);
+        close(fds[0]);
+        if (!why.empty()) {
+            refuse(why);
             return;
         }
-        c.monitor = text(c.setup.monitor);
-        c.hidden  = false;
+        const auto& s = c.setup;
+        const auto  copy = [](const auto* from, uint32_t n, auto& into) { into.assign(from, from + n); };
+        copy(at<cava::SUniform>(s.uniformsAt, s.uniforms), s.uniforms, c.uniformDescs);
+        copy(at<cava::SBuffer>(s.buffersAt, s.buffers), s.buffers, c.bufferDescs);
+        copy(at<cava::STexture>(s.texturesAt, s.textures), s.textures, c.textureDescs);
+        c.monitor      = text(s.monitor);
+        c.hidden       = false;
         c.framesSource = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, c.frames, WL_EVENT_READABLE, onFrame, nullptr);
         damage();
     }
@@ -501,6 +591,8 @@ namespace {
         msg.msg_control    = control;
         msg.msg_controllen = sizeof control;
         const ssize_t n    = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR))
+            return 0;
         if (n <= 0) {
             disconnect();
             return 0;
@@ -510,15 +602,15 @@ namespace {
             if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
                 for (size_t i = 0; i < (c->cmsg_len - CMSG_LEN(0)) / sizeof(int); i++)
                     fds.push_back(reinterpret_cast<int*>(CMSG_DATA(c))[i]);
-        switch (buf[0]) {
-            case cava::MSG_SETUP: onSetup(buf, n, fds); break;
-            case cava::MSG_HIDE:
-                g_client.hidden = true;
-                damage();
-                break;
-            default:
-                for (const int f : fds)
-                    close(f);
+        if (buf[0] == cava::MSG_SETUP) {
+            onSetup(buf, n, fds);
+            return 0;
+        }
+        for (const int f : fds)
+            close(f);
+        if (buf[0] == cava::MSG_HIDE) {
+            g_client.hidden = true;
+            damage();
         }
         return 0;
     }
@@ -575,9 +667,12 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_listenSource = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, g_listen, WL_EVENT_READABLE, onListen, nullptr);
 
     g_render = Event::bus()->m_events.render.stage.listen([](const Event::SRenderStageEvent& e) {
-        if (e.stage != RENDER_POST_WALLPAPER || !e.context || !g_client.shm || g_client.hidden || !e.monitor || e.monitor->m_name != g_client.monitor)
+        if (e.stage != RENDER_POST_WALLPAPER || !e.context)
             return;
-        Render::IHyprRenderer::addPassElement(e.context->get(), makeUnique<CCavaPass>(e.monitor));
+        const bool ours = g_client.shm && !g_client.hidden && e.monitor && e.monitor->m_name == g_client.monitor;
+        // A client that left has GL objects to delete, and only a draw has the context
+        if (ours || leftovers())
+            Render::IHyprRenderer::addPassElement(e.context->get(), makeUnique<CCavaPass>(ours ? e.monitor : nullptr));
     });
 
     return {.name = "cavawall", .description = "Draws cavawall's bars inside the compositor's own frame", .author = "cavawall", .version = "0.1"};
@@ -587,6 +682,11 @@ APICALL EXPORT void PLUGIN_EXIT() {
     g_render.reset();
     if (g_client.socket >= 0)
         disconnect();
+    // No frame draws after this to delete them in
+    if (Render::GL::g_pHyprOpenGL) {
+        Render::GL::g_pHyprOpenGL->makeEGLCurrent();
+        sweep();
+    }
     if (g_listenSource)
         wl_event_source_remove(g_listenSource);
     if (g_listen >= 0)

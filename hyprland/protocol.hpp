@@ -1,6 +1,6 @@
 // What cavawall sends this plugin. One setup message on a sequenced-packet
-// socket carries the shared memory and an eventfd; everything else lives in
-// that memory, which cavawall writes and this only reads
+// socket carries the shared memory, sealed against shrinking, and an eventfd;
+// everything else lives in that memory, which cavawall writes and this only reads
 #pragma once
 #include <cstdint>
 
@@ -70,4 +70,7 @@ namespace cava {
     // Messages, by their first byte
     constexpr uint8_t MSG_SETUP = 'S'; // then an SSetup, with [shm, eventfd] attached
     constexpr uint8_t MSG_HIDE  = 'H'; // stop drawing until the next frame
+    // The other way, plugin to cavawall: why it turns a setup down, as text,
+    // just before it closes. Hyprland's log is off by default
+    constexpr uint8_t MSG_REFUSED = 'R';
 }

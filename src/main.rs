@@ -1032,7 +1032,7 @@ impl AppState {
         // startup
         unsafe { scene.capture(self.program) };
         if let Err(e) = link.setup(&scene) {
-            say!("the Hyprland plugin went away ({e}); drawing on the surface");
+            say!("the setup did not reach the Hyprland plugin ({e})");
             self.plugin_gone();
         }
     }
@@ -1040,10 +1040,16 @@ impl AppState {
     /// The plugin closed or was unloaded: the surface, built all along and
     /// never shown, takes over
     fn plugin_gone(&mut self) {
+        let mut why = None;
         if let Some(link) = self.link.take() {
+            why = link.reason();
             self.poll.remove(link.fd());
         }
-        self.plugin_presence = plugin::Presence::Closed;
+        match &why {
+            Some(why) => say!("the Hyprland plugin turned the scene down ({why}); drawing on the surface"),
+            None => say!("the Hyprland plugin went away; drawing on the surface"),
+        }
+        self.plugin_presence = why.map_or(plugin::Presence::Closed, plugin::Presence::Declined);
         self.force_full_damage = true;
         self.redraw = true;
     }
@@ -1121,7 +1127,6 @@ impl AppState {
                 self.on_hypr_reply();
             }
             if ready.has(Source::Plugin) {
-                say!("the Hyprland plugin went away; drawing on the surface");
                 self.plugin_gone();
             }
             let rides = ready.has(Source::Audio) && self.on_audio_input(now);

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const VERSION: u32 = 1;
 const MSG_SETUP: u8 = b'S';
 const MSG_HIDE: u8 = b'H';
+const MSG_REFUSED: u8 = b'R';
 const U_FLOAT: u32 = 1;
 const U_INT: u32 = 5;
 const U_UINT: u32 = 6;
@@ -44,7 +45,9 @@ pub enum Presence {
     Refused(String),
     /// Connected, to the plugin in this Hyprland process
     Connected { hyprland: Option<i32> },
-    /// The plugin closed the connection: unloaded, or it turned the scene down
+    /// The plugin turned the scene down, and said why
+    Declined(String),
+    /// The plugin closed the connection with no reason: unloaded, most likely
     Closed,
 }
 
@@ -60,10 +63,8 @@ impl Presence {
             Self::Absent => "not loaded".to_owned(),
             Self::Refused(e) => format!("not answering ({e})"),
             Self::Connected { .. } => "drawing".to_owned(),
-            Self::Closed if there => {
-                let log = socket.and_then(Path::parent).map(|d| d.join("hyprland.log"));
-                format!("closed the connection; {} says why", log.map_or_else(|| "Hyprland's log".to_owned(), |l| l.display().to_string()))
-            }
+            Self::Declined(why) => format!("turned the scene down: {why}"),
+            Self::Closed if there => "closed the connection".to_owned(),
             Self::Closed => "unloaded".to_owned(),
         }
     }
@@ -359,12 +360,17 @@ impl Link {
         // SAFETY: syscalls on descriptors made and owned here; the mapping
         // is as long as the memory it maps
         unsafe {
-            let memfd = libc::memfd_create(c"cavawall".as_ptr(), libc::MFD_CLOEXEC);
+            let memfd = libc::memfd_create(c"cavawall".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
             if memfd < 0 {
                 return Err(io::Error::last_os_error());
             }
             let memfd = OwnedFd::from_raw_fd(memfd);
             if libc::ftruncate(memfd.as_raw_fd(), image.len() as libc::off_t) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Sealed at its size: memory shrinking under the plugin's mapping
+            // would crash the compositor, so the plugin refuses it unsealed
+            if libc::fcntl(memfd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL) < 0 {
                 return Err(io::Error::last_os_error());
             }
             let map = libc::mmap(std::ptr::null_mut(), image.len(), libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, memfd.as_raw_fd(), 0);
@@ -415,6 +421,26 @@ impl Link {
     /// Stop drawing until the next frame
     pub fn hide(&self) {
         let _ = send(self.socket.as_raw_fd(), &[MSG_HIDE], &[]);
+    }
+
+    /// Why the plugin closed, when it said: read once the socket hangs up
+    pub fn reason(&self) -> Option<String> {
+        refusal(self.socket.as_fd())
+    }
+}
+
+/// The text of a refusal waiting on `socket`, if one is
+fn refusal(socket: BorrowedFd<'_>) -> Option<String> {
+    let mut buf = [0u8; 4096];
+    loop {
+        // SAFETY: recv writes at most the buffer's length into it
+        let n = unsafe { libc::recv(socket.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+        let Ok(n) = usize::try_from(n) else { return None };
+        match buf[..n].split_first() {
+            None => return None,
+            Some((&MSG_REFUSED, why)) => return Some(String::from_utf8_lossy(why).trim().to_owned()),
+            Some(_) => {}
+        }
     }
 }
 
@@ -473,8 +499,31 @@ mod tests {
         assert_eq!(Presence::Absent.describe(Some(missing)), "not loaded");
         assert!(Presence::Absent.describe(Some(&here)).starts_with("loaded since"), "a socket made after startup");
         assert_eq!(Presence::Closed.describe(Some(missing)), "unloaded");
-        assert!(Presence::Closed.describe(Some(&here)).contains("hyprland.log"), "still loaded, so it said no");
+        assert_eq!(Presence::Closed.describe(Some(&here)), "closed the connection", "still loaded, and no reason given");
+        assert_eq!(Presence::Declined("not sealed".to_owned()).describe(Some(&here)), "turned the scene down: not sealed");
         assert_eq!(Presence::Off("CAVAWALL_PLUGIN=0").describe(None), "off (CAVAWALL_PLUGIN=0)");
+    }
+
+    /// The plugin's last word before it closes, past anything else queued
+    #[test]
+    fn a_refusal_is_read_after_the_hangup() {
+        let pair = || {
+            let mut fds = [0; 2];
+            // SAFETY: two ints for socketpair to fill
+            assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) }, 0);
+            // SAFETY: fresh descriptors, each owned once
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+        };
+        let (ours, plugin) = pair();
+        for msg in [&b"X"[..], b"Rthe memory is not sealed against shrinking"] {
+            // SAFETY: send reads the slice's own length
+            assert!(unsafe { libc::send(plugin.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) } > 0);
+        }
+        drop(plugin);
+        assert_eq!(refusal(ours.as_fd()).as_deref(), Some("the memory is not sealed against shrinking"));
+        let (ours, plugin) = pair();
+        drop(plugin);
+        assert_eq!(refusal(ours.as_fd()), None, "unloaded: a hangup with nothing said");
     }
 
     #[test]
