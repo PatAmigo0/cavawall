@@ -210,7 +210,7 @@
     #[test]
     fn nothing_moving_damages_nothing() {
         let hs = [0.0, -0.5, 0.25, 1.0];
-        assert!(rects_of(&hs, &hs, 1920, 703).is_empty());
+        assert_eq!(rects_of(&hs, &hs, 1920, 703), [] as [[i32; 4]; 0]);
     }
 
     #[test]

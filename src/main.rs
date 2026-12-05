@@ -805,7 +805,7 @@ impl AppState {
     /// not a live one, and clear_surface skips the clear when nothing is shown.
     /// It has to drain regardless - the source is level-triggered
     pub fn poll_external(&mut self) {
-        let changed = self.watch.as_mut().map(scheme::Watch::take).unwrap_or_default();
+        let changed = self.watch.as_mut().map_or_default(scheme::Watch::take);
         self.act_on(changed);
     }
 

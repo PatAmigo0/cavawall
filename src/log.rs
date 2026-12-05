@@ -78,7 +78,7 @@ pub fn init() {
         FD.store(f.into_raw_fd(), Ordering::Relaxed);
     }
     std::panic::set_hook(Box::new(|info| {
-        let place = info.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
+        let place = info.location().map_or_default(|l| format!(" at {}:{}", l.file(), l.line()));
         let what = info
             .payload()
             .downcast_ref::<&str>()

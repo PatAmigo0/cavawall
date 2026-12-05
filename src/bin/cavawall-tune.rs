@@ -311,7 +311,7 @@ const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "avif"
 /// ~/Pictures/cavawall-xray. Never the wallpaper folder - the shell's picker
 /// scans that one and would offer every x-ray picture as a wallpaper
 fn reveal_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME").map_or_default(PathBuf::from);
     let set = load_config().and_then(|c| c.bars.reveal_dir).filter(|d| !d.is_empty());
     match set.as_deref() {
         Some(d) => d.strip_prefix("~/").map_or_else(|| PathBuf::from(d), |rest| home.join(rest)),

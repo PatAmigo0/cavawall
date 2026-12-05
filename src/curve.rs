@@ -939,7 +939,7 @@ mod tests {
         assert_eq!(allocate(&[100.0, 0.001], &free(2), 8), vec![8, 0]);
         // Degenerate input still totals exactly
         assert_eq!(allocate(&[0.0, 0.0], &free(2), 5).iter().sum::<u32>(), 5);
-        assert!(allocate(&[], &free(0), 5).is_empty());
+        assert_eq!(allocate(&[], &free(0), 5), Vec::<u32>::new());
         for n in [1u32, 7, 27, 64, 200] {
             assert_eq!(allocate(&[2.0, 5.0, 0.3], &free(3), n).iter().sum::<u32>(), n, "for {n}");
         }
@@ -997,7 +997,7 @@ mod tests {
         // point: one path left means it takes every bar
         let broken = vec![paths[0].clone(), PathSpec::default()];
         assert_eq!(build(&broken, 9, 1.0, Fit::STRETCH).len(), 9);
-        assert!(build(&[], 9, 1.0, Fit::STRETCH).is_empty());
+        assert_eq!(build(&[], 9, 1.0, Fit::STRETCH), []);
     }
 
     /// A bar finds its palette's stops, and the bars sharing a palette run
@@ -1013,7 +1013,7 @@ mod tests {
         assert_eq!(got[5], [0.0, 2.0, 0.75, 0.25], "an index past the slots falls back to the first");
         assert_eq!(got[1], [4.0, 1.0, 0.0, 0.5]);
         assert_eq!(got[3], [4.0, 1.0, 0.5, 0.5]);
-        assert!(bar_palettes(&[bar(0)], &[]).is_empty());
+        assert_eq!(bar_palettes(&[bar(0)], &[]), Vec::<[f32; 4]>::new());
     }
 
     /// Parity fill by XOR needs every point inside a polygon covered an odd

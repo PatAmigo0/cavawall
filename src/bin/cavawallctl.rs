@@ -280,7 +280,7 @@ fn set_disabled(image: Option<&Path>, off: bool) -> Result<String, String> {
     let status = request(&Request::Status).ok().and_then(|r| r.data);
     let field = |k: &str| status.as_ref().and_then(|d| d.get(k)?.as_str().map(str::to_owned));
     let config = field("config").map_or_else(|| app_config::config_dir().join("config.toml"), PathBuf::from);
-    let dir = config.parent().map(Path::to_path_buf).unwrap_or_default();
+    let dir = config.parent().map_or_default(Path::to_path_buf);
     let running = field("curve_key");
     let (key, what) = if let Some(p) = image {
         let key = curve::content_key(p).ok_or_else(|| format!("cannot read {}", p.display()))?;

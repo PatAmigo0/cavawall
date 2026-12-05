@@ -24,7 +24,7 @@ enum Source {
 static SOURCE: OnceLock<Source> = OnceLock::new();
 
 fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+    std::env::var_os("HOME").map_or_default(PathBuf::from)
 }
 
 fn xdg(var: &str, fallback: &str) -> PathBuf {

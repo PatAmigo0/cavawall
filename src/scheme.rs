@@ -242,7 +242,7 @@ impl Watch {
         let (scheme_wd, shell_wd, wallpaper_wd, plugin_wd) =
             (self.scheme_wd, self.shell_wd, self.wallpaper_wd, self.plugin_wd);
         let plugin_name = self.plugin_name.as_slice();
-        let palette_name = palette().file_name().map(std::ffi::OsStr::as_bytes).unwrap_or_default();
+        let palette_name = palette().file_name().map_or_default(std::ffi::OsStr::as_bytes);
         let wallpaper_name = self.wallpaper_name.as_deref().map(str::as_bytes);
         let buf = &mut self.buf.0;
         let mut hit = Changed::default();
