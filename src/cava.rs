@@ -158,9 +158,8 @@ where
 }
 
 /// The default path's FFT: a complex FFT of half the size over the windowed
-/// frames taken in pairs, in place, and no spectrum kept. A bar unpacks the
-/// bins it sums from that transform as it sums them, so bins no bar reads,
-/// most of them, are never unpacked, and nothing is written for them
+/// frames taken in pairs, in place. Only the bins bars read are unpacked
+/// from it, all in one pass, and a bar sums its run of them
 struct FastFft {
     size: usize,
     /// The first half of the symmetric window, which the second half mirrors
@@ -174,6 +173,8 @@ struct FastFft {
     /// full FFT's: the filter undone and the kept eighth made up. Empty
     /// otherwise, where it is a half for every bin
     weights: Box<[f32]>,
+    /// Each bin a bar reads, unpacked and weighted by the last `run`
+    mags: Box<[f32]>,
 }
 
 impl FastFft {
@@ -211,9 +212,48 @@ impl FastFft {
             buf: vec![Complex::new(0.0, 0.0); size / 2].into_boxed_slice(),
             twiddles: (0..bins).map(turn).collect(),
             weights: weight.map_or_else(Box::default, |w| (0..bins).map(|k| w(k) as f32).collect()),
+            mags: vec![0.0; bins].into_boxed_slice(),
             plan,
         }
     }
+
+    /// Bins 1 up to the highest a bar reads, unpacked from the transform and
+    /// weighted into `mags`. One flat pass fills SIMD lanes, where most bars
+    /// alone span fewer bins than a vector holds
+    fn unpack(&mut self) {
+        let (z, m) = (&*self.buf, self.buf.len());
+        let top = self.mags.len().min(m);
+        if top < 2 {
+            return;
+        }
+        // Bin k pairs with m - k: forwards through one, backwards through the other
+        let len = top - 1;
+        let (fwd, back, tw) = (&z[1..top], &z[m - len..m], &self.twiddles[1..top]);
+        let out = &mut self.mags[1..top];
+        let lanes = out.iter_mut().zip(fwd).zip(back.iter().rev()).zip(tw);
+        if self.weights.is_empty() {
+            for (((o, f), b), t) in lanes {
+                *o = 0.5 * unpacked(*f, *b, *t);
+            }
+        } else {
+            for ((((o, f), b), t), w) in lanes.zip(&self.weights[1..top]) {
+                *o = unpacked(*f, *b, *t) * w;
+            }
+        }
+    }
+}
+
+/// A sum in eight lanes, which the compiler keeps in one vector register:
+/// a plain float sum must go in order, one add at a time
+fn sum8(v: &[f32]) -> f32 {
+    let (chunks, rest) = v.as_chunks::<8>();
+    let mut acc = [0.0f32; 8];
+    for c in chunks {
+        for j in 0..8 {
+            acc[j] += c[j];
+        }
+    }
+    acc.iter().sum::<f32>() + rest.iter().sum::<f32>()
 }
 
 /// `src` windowed into `dst`, which sit at window position `from` on: the
@@ -276,6 +316,7 @@ where
         windowed(x2, second, first.len(), &self.half_window);
         let len = self.plan.get_inplace_scratch_len();
         self.plan.process_with_scratch(&mut self.buf, &mut scratch[..len]);
+        self.unpack();
     }
 
     fn band(&self, bins: std::ops::Range<usize>) -> f64 {
@@ -289,39 +330,7 @@ where
         }
         let top = hi.min(m);
         if lo < top {
-            // Bin k pairs with m - k: forwards through one, backwards
-            // through the other, eight lanes at a time
-            let fwd = &z[lo..top];
-            let back = &z[m - top + 1..=m - lo];
-            let tw = &self.twiddles[lo..top];
-            let (len, chunks) = (fwd.len(), fwd.len() / 8);
-            let mut acc = [0.0f32; 8];
-            let mut rest = 0.0f32;
-            if self.weights.is_empty() {
-                for c in 0..chunks {
-                    let (f, b, t) = (&fwd[c * 8..c * 8 + 8], &back[len - c * 8 - 8..len - c * 8], &tw[c * 8..c * 8 + 8]);
-                    for j in 0..8 {
-                        acc[j] += unpacked(f[j], b[7 - j], t[j]);
-                    }
-                }
-                for i in chunks * 8..len {
-                    rest += unpacked(fwd[i], back[len - 1 - i], tw[i]);
-                }
-                sum = fma(0.5, acc.iter().sum::<f32>() + rest, sum);
-            } else {
-                let wt = &self.weights[lo..top];
-                for c in 0..chunks {
-                    let (f, b, t) = (&fwd[c * 8..c * 8 + 8], &back[len - c * 8 - 8..len - c * 8], &tw[c * 8..c * 8 + 8]);
-                    let w = &wt[c * 8..c * 8 + 8];
-                    for j in 0..8 {
-                        acc[j] = fma(unpacked(f[j], b[7 - j], t[j]), w[j], acc[j]);
-                    }
-                }
-                for i in chunks * 8..len {
-                    rest = fma(unpacked(fwd[i], back[len - 1 - i], tw[i]), wt[i], rest);
-                }
-                sum += acc.iter().sum::<f32>() + rest;
-            }
+            sum += sum8(&self.mags[lo..top]);
         }
         if hi > m {
             sum = fma(unpacked(z[0], z[0], Complex::new(-1.0, 0.0)), weight(m), sum);
@@ -1218,6 +1227,37 @@ mod tests {
         assert!(Engine::new(Settings { noise_reduction: f64::NAN, ..Settings::default() }).is_err());
         assert!(Engine::new(Settings { monstercat: f64::INFINITY, ..Settings::default() }).is_err());
         assert!(Engine::new(Settings { sleep_timer: u32::MAX, framerate: 60, ..Settings::default() }).is_ok(), "a sleep timer past u32 saturates");
+    }
+
+    /// Time a frame takes at a few bar counts. A measurement, not a check: run
+    /// it alone and pinned, `taskset -c 2 cargo test --release engine_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a timing"]
+    fn engine_speed() {
+        let mut seed = 1u32;
+        let samples: Vec<[i16; 2]> = (0..1066 * 64)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let v = (seed >> 16) as i16 / 4;
+                [v, v / 2]
+            })
+            .collect();
+        for bars in [12, 87, 200] {
+            let mut e = Engine::new(Settings { rate: 48_000, framerate: 45, bars, layout: Layout::Average, autosens: false, ..Settings::default() }).unwrap();
+            let mut frame = vec![0u8; bars * 2];
+            for chunk in samples.chunks(1066).take(64) {
+                e.frame(chunk, &mut frame);
+            }
+            let start = std::time::Instant::now();
+            let mut n = 0u32;
+            for _ in 0..100 {
+                for chunk in samples.chunks(1066) {
+                    e.frame(chunk, &mut frame);
+                    n += 1;
+                }
+            }
+            eprintln!("{bars:>3} bars: {:.2} us a frame", start.elapsed().as_secs_f64() * 1e6 / f64::from(n));
+        }
     }
 
     /// cava meters its input only when its frames outrun its buffer
