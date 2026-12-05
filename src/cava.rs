@@ -199,6 +199,7 @@ impl FastFft {
     }
 
     fn build(size: usize, window: impl Fn(usize) -> f64, weight: Option<&dyn Fn(usize) -> f64>, bins: usize, planner: &mut rustfft::FftPlanner<f32>) -> Self {
+        assert!(size.is_multiple_of(2), "real frames pair up into the half-size transform");
         let plan = planner.plan_fft_forward(size / 2);
         let turn = |k: usize| {
             let a = -2.0 * std::f64::consts::PI * k as f64 / size as f64;
@@ -267,9 +268,9 @@ where
         let start = (head + ring.len() - n) % ring.len();
         let first = &ring[start..(start + n).min(ring.len())];
         let second = &ring[..n - first.len()];
-        // SAFETY: Complex<f32> is repr(C) of two f32, so the buffer is
-        // exactly `n` f32 in a row: the real frames the transform pairs up
-        let x = unsafe { std::slice::from_raw_parts_mut(self.buf.as_mut_ptr().cast::<f32>(), n) };
+        // SAFETY: Complex<f32> is repr(C) of two f32, so the buffer is its
+        // length twice over in f32: the `n` real frames the transform pairs up
+        let x = unsafe { std::slice::from_raw_parts_mut(self.buf.as_mut_ptr().cast::<f32>(), self.buf.len() * 2) };
         let (x1, x2) = x.split_at_mut(first.len());
         windowed(x1, first, 0, &self.half_window);
         windowed(x2, second, first.len(), &self.half_window);
@@ -618,7 +619,7 @@ impl Plan {
             self.frame_skip = self.frame_skip.saturating_add(1);
         } else {
             self.framerate -= self.framerate / 64.0;
-            self.framerate += f64::from(self.rate.wrapping_mul(self.frame_skip)) / new.len() as f64 / 64.0;
+            self.framerate += f64::from(self.rate) * f64::from(self.frame_skip) / new.len() as f64 / 64.0;
             self.frame_skip = 1;
             let was_silent = self.quiet == len;
             let loud = new.iter().rposition(|f| f[0] != 0 || f[1] != 0);
@@ -627,23 +628,32 @@ impl Plan {
                 Some(i) => new.len() - 1 - i,
                 None => (self.quiet + new.len()).min(len),
             };
-            // Silence written over silence changes nothing but where the
-            // oldest frame is
-            if !(silence && was_silent) {
-                let (l, r) = self.ring.split_at_mut(len);
-                let (a, b) = new.split_at(new.len().min(len - self.head));
-                for ((l, r), f) in l[self.head..].iter_mut().zip(&mut r[self.head..]).zip(a) {
-                    *l = f[0];
-                    *r = f[1];
+            // The decimator filters each frame it keeps with the ones before
+            // it, so a batch near the ring's length goes in two halves: each
+            // is filtered before the next one lands on that history
+            let half = if self.decimated.is_some() && new.len() > len - TAPS.len() { new.len() / 2 } else { new.len() };
+            for part in [&new[..half], &new[half..]] {
+                if part.is_empty() {
+                    continue;
                 }
-                for ((l, r), f) in l.iter_mut().zip(r.iter_mut()).zip(b) {
-                    *l = f[0];
-                    *r = f[1];
+                // Silence written over silence changes nothing but where the
+                // oldest frame is
+                if !(silence && was_silent) {
+                    let (l, r) = self.ring.split_at_mut(len);
+                    let (a, b) = part.split_at(part.len().min(len - self.head));
+                    for ((l, r), f) in l[self.head..].iter_mut().zip(&mut r[self.head..]).zip(a) {
+                        *l = f[0];
+                        *r = f[1];
+                    }
+                    for ((l, r), f) in l.iter_mut().zip(r.iter_mut()).zip(b) {
+                        *l = f[0];
+                        *r = f[1];
+                    }
                 }
-            }
-            self.head = (self.head + new.len()) % len;
-            if let Some(d) = &mut self.decimated {
-                d.push(&self.ring, self.head, new.len(), silence && was_silent);
+                self.head = (self.head + part.len()) % len;
+                if let Some(d) = &mut self.decimated {
+                    d.push(&self.ring, self.head, part.len(), silence && was_silent);
+                }
             }
         }
 
@@ -664,7 +674,8 @@ impl Plan {
             }
         }
         let framerate_mod = 66.0 / self.framerate;
-        let gravity_mod = framerate_mod.powf(2.5) * 2.0 / self.noise_reduction;
+        // Used only past the gate; below it, at 0, it would be infinite
+        let gravity_mod = if self.noise_reduction > 0.1 { framerate_mod.powf(2.5) * 2.0 / self.noise_reduction } else { 0.0 };
         let integral_mod = framerate_mod.powf(0.1);
         let bars = &mut Bars { out, fall: &mut self.fall, mem: &mut self.mem, peak: &mut self.peak, prev: &mut self.prev };
         let mods = (self.noise_reduction, gravity_mod, integral_mod);
@@ -762,6 +773,12 @@ impl Engine {
     #[cold]
     #[inline(never)]
     pub fn new(settings: Settings) -> Result<Self, String> {
+        // A NaN passes every clamp and stays in the smoothing for good
+        for (name, v) in [("sensitivity", settings.sens), ("noise_reduction", settings.noise_reduction), ("monstercat", settings.monstercat)] {
+            if !v.is_finite() {
+                return Err(format!("{name} must be a finite number, not {v}"));
+            }
+        }
         let per_channel = if settings.layout == Layout::Stereo { settings.bars / 2 } else { settings.bars };
         if settings.layout == Layout::Stereo && !settings.bars.is_multiple_of(2) {
             return Err(format!("stereo needs an even bar count, not {}", settings.bars));
@@ -796,7 +813,7 @@ impl Engine {
             per_frame,
             buffered: per_frame < 512,
             silent: 0,
-            sleep_after: framerate * settings.sleep_timer,
+            sleep_after: framerate.saturating_mul(settings.sleep_timer),
         })
     }
 
@@ -862,23 +879,26 @@ impl Engine {
                 }
             }
         }
-        let mut put = |i: usize, v: f32| {
-            let v = (v as i32).clamp(0, 65_535) as u16;
-            frame[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
-        };
+        // Sliced once, so a short `frame` fails here and the loops carry no checks
+        let cells = &mut frame.as_chunks_mut::<2>().0[..self.settings.bars];
+        let cell = |v: f32| ((v as i32).clamp(0, 65_535) as u16).to_le_bytes();
         match self.settings.layout {
             Layout::Stereo => {
-                for (i, v) in self.left.iter().rev().chain(self.right.iter()).enumerate() {
-                    put(i, *v);
+                let (l, r) = cells.split_at_mut(self.left.len());
+                for (c, v) in l.iter_mut().zip(self.left.iter().rev()) {
+                    *c = cell(*v);
+                }
+                for (c, v) in r.iter_mut().zip(&*self.right) {
+                    *c = cell(*v);
                 }
             }
             Layout::Average => {
-                for (i, (l, r)) in self.left.iter().zip(self.right.iter()).enumerate() {
-                    put(i, (l + r) / 2.0);
+                for ((c, l), r) in cells.iter_mut().zip(&*self.left).zip(&*self.right) {
+                    *c = cell((l + r) / 2.0);
                 }
             }
-            Layout::Left => self.left.iter().enumerate().for_each(|(i, v)| put(i, *v)),
-            Layout::Right => self.right.iter().enumerate().for_each(|(i, v)| put(i, *v)),
+            Layout::Left => cells.iter_mut().zip(&*self.left).for_each(|(c, v)| *c = cell(*v)),
+            Layout::Right => cells.iter_mut().zip(&*self.right).for_each(|(c, v)| *c = cell(*v)),
         }
     }
 }
@@ -1160,6 +1180,44 @@ mod tests {
         assert_eq!(awake, 10, "ten frames, then asleep");
         assert!(e.asleep());
         assert!(!e.sleeps(false), "the first sound wakes it");
+    }
+
+    /// A batch as long as the ring, as after a stall, decimates as the same
+    /// frames do in small pieces: the filter reads its history before the
+    /// batch's end lands on it
+    #[test]
+    fn a_whole_ring_at_once_decimates_as_pieces_do() {
+        let plan = || Plan::new(32, 48_000, [true, true], false, 0.77, (50, 10_000), false).unwrap();
+        let (mut whole, mut pieces) = (plan(), plan());
+        assert!(whole.decimated.is_some(), "the fast path decimates its bass");
+        let wave = |n: usize, step: usize| -> Vec<[i16; 2]> {
+            (0..n)
+                .map(|i| {
+                    let v = ((i * step) % 2000) as i16 - 1000;
+                    [v, v / 2]
+                })
+                .collect()
+        };
+        let mut out = vec![0.0; 64];
+        for chunk in wave(3000, 7).chunks(800) {
+            whole.execute(chunk, &mut out);
+            pieces.execute(chunk, &mut out);
+        }
+        let batch = wave(whole.len, 13);
+        whole.execute(&batch, &mut out);
+        for chunk in batch.chunks(800) {
+            pieces.execute(chunk, &mut out);
+        }
+        let (a, b) = (whole.decimated.as_ref().unwrap(), pieces.decimated.as_ref().unwrap());
+        assert_eq!(a.head, b.head);
+        assert!(a.ring == b.ring, "the decimated rings differ");
+    }
+
+    #[test]
+    fn a_setting_that_is_not_a_number_is_refused() {
+        assert!(Engine::new(Settings { noise_reduction: f64::NAN, ..Settings::default() }).is_err());
+        assert!(Engine::new(Settings { monstercat: f64::INFINITY, ..Settings::default() }).is_err());
+        assert!(Engine::new(Settings { sleep_timer: u32::MAX, framerate: 60, ..Settings::default() }).is_ok(), "a sleep timer past u32 saturates");
     }
 
     /// cava meters its input only when its frames outrun its buffer
