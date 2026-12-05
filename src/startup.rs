@@ -582,7 +582,7 @@ pub(crate) fn run() {
             .shapes
             .iter()
             .map(|(pts, shape)| curve::Occluder {
-                points: pts.iter().filter(|p| p.len() >= 2).map(point).collect(),
+                points: pts.iter().filter(|p| app_config::usable_point(p)).map(point).collect(),
                 closed: *shape == OccluderShape::Closed,
             })
             .collect();

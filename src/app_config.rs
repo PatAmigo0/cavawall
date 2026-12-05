@@ -439,11 +439,18 @@ pub struct PathConfig {
     pub cut_by: Option<Vec<String>>,
 }
 
+/// A point a path or an occluder can use: x and y both there and finite.
+/// TOML reads `nan` and `inf` as numbers
+#[must_use]
+pub const fn usable_point(p: &[f32]) -> bool {
+    p.len() >= 2 && p[0].is_finite() && p[1].is_finite()
+}
+
 impl PathConfig {
-    /// Two points or more: anything less draws nothing and takes no bars
+    /// Two usable points or more: anything less draws nothing and takes no bars
     #[must_use]
     pub fn is_drawn(&self) -> bool {
-        self.points.iter().filter(|p| p.len() >= 2).count() >= 2
+        self.points.iter().filter(|p| usable_point(p)).count() >= 2
     }
 }
 
@@ -537,7 +544,7 @@ impl CurveConfig {
     /// and so is every name that matches none
     #[must_use]
     pub fn occlusion(&self) -> Occlusion<'_> {
-        let drawn = |p: &[Vec<f32>]| p.iter().filter(|v| v.len() >= 2).count() >= 2;
+        let drawn = |p: &[Vec<f32>]| p.iter().filter(|v| usable_point(v)).count() >= 2;
         let mut shapes = Vec::new();
         let mut names: Vec<Option<&str>> = Vec::new();
         for o in self.occluder.iter().flatten().filter(|o| drawn(&o.points)) {
@@ -1038,6 +1045,18 @@ pub fn load_config(path: &std::path::Path) -> Result<Config, String> {
 #[allow(clippy::float_cmp, clippy::suboptimal_flops, clippy::manual_midpoint, clippy::decimal_bitwise_operands, reason = "tests compare exact values and keep their maths independent of the code they check")]
 mod tests {
     use super::*;
+
+    /// A path drawn on the strength of a point the geometry then drops would
+    /// leave the bar buffers sized for nothing
+    #[test]
+    fn a_point_that_is_no_number_does_not_count() {
+        assert!(usable_point(&[0.1, 0.5]));
+        assert!(!usable_point(&[f32::NAN, 0.5]));
+        assert!(!usable_point(&[0.1, f32::INFINITY]));
+        assert!(!usable_point(&[0.1]));
+        let path = PathConfig { points: vec![vec![f32::NAN, 0.5], vec![0.2, 0.5]], ..PathConfig::default() };
+        assert!(!path.is_drawn(), "one usable point is no path");
+    }
 
     fn stop(hex: &str) -> ConfigColor {
         ConfigColor::Simple(hex.to_string())

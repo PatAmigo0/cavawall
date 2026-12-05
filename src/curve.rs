@@ -248,12 +248,13 @@ impl PathSpec {
                 .points
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| p.len() >= 2)
+                .filter(|(_, p)| crate::app_config::usable_point(p))
                 .map(|(i, p)| Control {
                     x: p[0],
                     y: p[1],
-                    scale: p.get(2).copied().unwrap_or(1.0).max(0.0),
-                    angle: p.get(3).copied(),
+                    // A scale or an angle that is no number is as good as unset
+                    scale: p.get(2).copied().filter(|s| s.is_finite()).unwrap_or(1.0).max(0.0),
+                    angle: p.get(3).copied().filter(|a| a.is_finite()),
                     tension: tension.get(i).copied().filter(|t| t.is_finite()).unwrap_or(0.0).clamp(-1.0, 1.0),
                 })
                 .collect(),
@@ -384,12 +385,16 @@ pub fn occluder_floor_into(floor: &mut Vec<f32>, own: &mut Vec<f32>, occluders: 
             (m[0].clamp(0.0, 1.0), 1.0 - m[1].clamp(0.0, 1.0))
         });
         let pts: Vec<(f32, f32)> = pts.collect();
+        // Joins round outward, so no bucket between segments is missed; the
+        // outline's own ends round inward, past which it hides nothing
+        let (x0, x1) = pts.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
+        let (first, end) = (((x0 * last).ceil() as usize).min(HORIZON_BUCKETS - 1), (x1 * last).floor() as usize);
         for w in pts.windows(2) {
             let (a, b) = (w[0], w[1]);
-            let lo = ((a.0.min(b.0) * last).floor() as usize).min(HORIZON_BUCKETS - 1);
-            let hi = ((a.0.max(b.0) * last).ceil() as usize).min(HORIZON_BUCKETS - 1);
+            let lo = ((a.0.min(b.0) * last).floor() as usize).max(first);
+            let hi = ((a.0.max(b.0) * last).ceil() as usize).min(end).min(HORIZON_BUCKETS - 1);
             let low = a.1.min(b.1);
-            for slot in &mut own[lo..=hi] {
+            for slot in own.get_mut(lo..=hi).into_iter().flatten() {
                 *slot = if slot.is_nan() { low } else { slot.min(low) };
             }
         }
@@ -433,7 +438,9 @@ fn split(weights: &[f32], count: u32) -> Vec<u32> {
     if n == 0 {
         return Vec::new();
     }
-    let total: f32 = weights.iter().sum();
+    // In f64, where every u32 count is exact and the floored parts cannot
+    // add up past `count`
+    let total: f64 = weights.iter().copied().map(f64::from).sum();
     // NaN included: a weight that is not a positive number cannot be
     // proportioned by
     if !total.is_finite() || total <= 0.0 {
@@ -446,7 +453,7 @@ fn split(weights: &[f32], count: u32) -> Vec<u32> {
         }
         return out;
     }
-    let ideal: Vec<f32> = weights.iter().map(|w| count as f32 * w / total).collect();
+    let ideal: Vec<f64> = weights.iter().map(|&w| f64::from(count) * f64::from(w) / total).collect();
     let mut out: Vec<u32> = ideal.iter().map(|v| *v as u32).collect();
     let assigned: u32 = out.iter().sum();
     let mut order: Vec<usize> = (0..n).collect();
@@ -639,8 +646,8 @@ pub fn wallpaper_size(path: &std::path::Path) -> Option<(u32, u32)> {
 /// the output, and decoding a 3-megapixel JPEG to learn two integers would be
 /// absurd. PNG, JPEG, WebP and GIF cover what wallpaper daemons are fed
 ///
-/// Reads the first 64 KiB, and the rest only for a JPEG whose metadata
-/// pushes its frame header further in
+/// Reads the first 64 KiB. A JPEG whose metadata pushes its frame header
+/// further in is walked segment by segment, the metadata seeked past
 #[must_use]
 pub fn image_size(path: &std::path::Path) -> Option<(u32, u32)> {
     use std::io::Read as _;
@@ -654,8 +661,51 @@ pub fn image_size(path: &std::path::Path) -> Option<(u32, u32)> {
     if bytes.len() < HEAD as usize || !bytes.starts_with(&[0xff, 0xd8]) {
         return None;
     }
-    file.read_to_end(&mut bytes).ok()?;
-    size_of_image(&bytes)
+    jpeg_size(std::io::BufReader::new(file))
+}
+
+/// A JPEG's size from its frame header, walking the marker segments before
+/// it: a marker is 0xFF, any further 0xFF fill, then its type. None once the
+/// scan or the image's end comes first, or for a size the header leaves to a
+/// later marker
+fn jpeg_size(mut r: impl std::io::Read + std::io::Seek) -> Option<(u32, u32)> {
+    let mut byte = [0u8; 1];
+    let mut next = |r: &mut dyn std::io::Read| r.read_exact(&mut byte).ok().map(|()| byte[0]);
+    r.seek(std::io::SeekFrom::Start(2)).ok()?;
+    loop {
+        if next(&mut r)? != 0xff {
+            continue;
+        }
+        let marker = loop {
+            let b = next(&mut r)?;
+            if b != 0xff {
+                break b;
+            }
+        };
+        match marker {
+            // Stuffing, the standalone RSTn and TEM, or SOI again
+            0x00 | 0x01 | 0xd0..=0xd8 => continue,
+            // EOI, or SOS: compressed data from here, and a frame header comes before it
+            0xd9 | 0xda => return None,
+            _ => {}
+        }
+        let mut len = [0u8; 2];
+        r.read_exact(&mut len).ok()?;
+        let len = u16::from_be_bytes(len);
+        if len < 2 {
+            return None;
+        }
+        // Any SOFn except the four that are not frame headers
+        if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            let mut head = [0u8; 5];
+            if len < 8 || r.read_exact(&mut head).is_err() {
+                return None;
+            }
+            let (h, w) = (u16::from_be_bytes([head[1], head[2]]), u16::from_be_bytes([head[3], head[4]]));
+            return (w > 0 && h > 0).then_some((u32::from(w), u32::from(h)));
+        }
+        r.seek(std::io::SeekFrom::Current(i64::from(len) - 2)).ok()?;
+    }
 }
 
 /// As `image_size`, for bytes already in hand
@@ -694,40 +744,7 @@ pub fn size_of_image(b: &[u8]) -> Option<(u32, u32)> {
     if !b.starts_with(&[0xff, 0xd8]) {
         return None;
     }
-    // JPEG: walk the marker segments to the frame header, which is the only
-    // one carrying the dimensions. Markers are 0xFF followed by a type; the
-    // padding between them is any number of further 0xFF bytes
-    let mut i = 2;
-    while i + 9 < b.len() {
-        if b[i] != 0xff {
-            i += 1;
-            continue;
-        }
-        let marker = b[i + 1];
-        if marker == 0xff {
-            i += 1;
-            continue;
-        }
-        // Standalone markers carry no length: RSTn, SOI, EOI, TEM
-        if (0xd0..=0xd9).contains(&marker) || marker == 0x01 {
-            i += 2;
-            continue;
-        }
-        let len = usize::from(u16::from_be_bytes([b[i + 2], b[i + 3]]));
-        // Any SOFn except the four that are not frame headers
-        let sof = (0xc0..=0xcf).contains(&marker)
-            && !matches!(marker, 0xc4 | 0xc8 | 0xcc);
-        if sof {
-            let h = u16::from_be_bytes([b[i + 5], b[i + 6]]);
-            let w = u16::from_be_bytes([b[i + 7], b[i + 8]]);
-            return Some((u32::from(w), u32::from(h)));
-        }
-        if len < 2 {
-            return None;
-        }
-        i += 2 + len;
-    }
-    None
+    jpeg_size(std::io::Cursor::new(b))
 }
 
 /// How a wallpaper's coordinates land on the output
@@ -902,6 +919,50 @@ mod tests {
     #[test]
     fn a_gif_reads_its_size() {
         assert_eq!(size_of_image(b"GIF89a\x80\x07\x38\x04\xf7\x00\x00"), Some((1920, 1080)));
+    }
+
+    /// A JPEG: SOI, the segments given, then whatever follows
+    fn jpeg(segments: &[(u8, &[u8])], tail: &[u8]) -> Vec<u8> {
+        let mut b = vec![0xff, 0xd8];
+        for (marker, body) in segments {
+            b.extend([0xff, *marker]);
+            b.extend(u16::try_from(body.len() + 2).unwrap().to_be_bytes());
+            b.extend(*body);
+        }
+        b.extend(tail);
+        b
+    }
+
+    /// Precision, then height and width, then the components
+    const SOF_1080P: &[u8] = &[8, 0x04, 0x38, 0x07, 0x80, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1];
+
+    #[test]
+    fn a_jpeg_reads_its_size_from_the_frame_header() {
+        assert_eq!(size_of_image(&jpeg(&[(0xe0, b"JFIF\0\x01\x01"), (0xc0, SOF_1080P)], &[])), Some((1920, 1080)));
+        let mut padded = jpeg(&[(0xe0, b"JFIF\0")], &[0xff, 0xff, 0xff]);
+        padded.extend(&jpeg(&[(0xc2, SOF_1080P)], &[])[2..]);
+        assert_eq!(size_of_image(&padded), Some((1920, 1080)), "fill bytes before a progressive frame header");
+    }
+
+    #[test]
+    fn a_jpeg_without_a_frame_header_before_its_scan_has_no_size() {
+        // A fake frame header inside the compressed data must not be read
+        let scan = jpeg(&[(0xda, &[1, 1, 0, 0, 63, 0])], &[0xff, 0xc0, 0x00, 0x11, 8, 0x04, 0x38, 0x07, 0x80]);
+        assert_eq!(size_of_image(&scan), None);
+        let deferred = [8, 0, 0, 0x07, 0x80, 1, 1, 0x11, 0];
+        assert_eq!(size_of_image(&jpeg(&[(0xc0, &deferred)], &[])), None, "a height left to a DNL marker");
+        assert_eq!(size_of_image(&jpeg(&[(0xc0, &[8, 0x04])], &[])), None, "a header too short to hold the size");
+    }
+
+    /// Metadata past the first 64 KiB is seeked over, not read
+    #[test]
+    fn a_jpeg_with_big_metadata_still_reads_its_size() {
+        let exif = vec![0u8; 65_000];
+        let b = jpeg(&[(0xe1, &exif), (0xe2, &exif), (0xc0, SOF_1080P)], &[0u8; 64]);
+        let path = std::env::temp_dir().join(format!("cavawall-jpeg-{}", std::process::id()));
+        std::fs::write(&path, &b).unwrap();
+        assert_eq!(image_size(&path), Some((1920, 1080)));
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// A per-point angle overrides the tangent, and only where it is set
@@ -1096,6 +1157,19 @@ mod tests {
         let partial = occluder_floor(&set, 0b001, Fit::STRETCH);
         assert!((partial[0] - 0.2).abs() < 1e-6, "one not cutting every bar is ignored");
         assert!(occluder_floor(&set, 0, Fit::STRETCH).iter().all(|h| *h == 0.0));
+    }
+
+    /// A bucket only partly under a skyline that ends mid-screen is not
+    /// hidden: the floor would crop away bars that show beside it
+    #[test]
+    fn a_skyline_hides_no_bucket_past_its_own_ends() {
+        let ridge = [Occluder { points: seg(0.2, 0.8, 0.5), closed: false }];
+        let floor = occluder_floor(&ridge, 0b1, Fit::STRETCH);
+        let last = (HORIZON_BUCKETS - 1) as f32;
+        let (left, right) = ((0.2 * last).floor() as usize, (0.8 * last).ceil() as usize);
+        assert_eq!(floor[left], 0.0, "bucket {left} is only partly under it");
+        assert_eq!(floor[right], 0.0, "bucket {right} is only partly under it");
+        assert!((floor[left + 1] - 0.5).abs() < 1e-6 && (floor[right - 1] - 0.5).abs() < 1e-6, "the buckets fully under it are");
     }
 
     /// The same point in the file has to land on the same feature of the
@@ -1293,5 +1367,38 @@ mod tests {
         let spec = PathSpec::from_config(&path, &CurveConfig::default(), 0, 0);
         let t: Vec<f32> = spec.controls.iter().map(|c| c.tension).collect();
         assert_eq!(t, [1.0, 1.0, 0.0]);
+    }
+}
+
+#[cfg(test)]
+mod against_ffprobe {
+    /// Every JPEG in a folder sized as ffprobe sizes it:
+    /// `CAVAWALL_JPEGS=<dir> cargo test --release jpegs_match -- --ignored`
+    #[test]
+    #[ignore = "needs a folder of JPEGs and ffprobe"]
+    fn jpegs_match_ffprobe() {
+        let dir = std::env::var_os("CAVAWALL_JPEGS").expect("CAVAWALL_JPEGS");
+        let (mut checked, mut wrong) = (0, Vec::new());
+        for entry in walk(std::path::Path::new(&dir)) {
+            let ext = entry.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+            if !matches!(ext.as_deref(), Some("jpg" | "jpeg")) {
+                continue;
+            }
+            checked += 1;
+            if super::image_size(&entry) != crate::video::size(&entry) {
+                wrong.push(entry);
+            }
+        }
+        eprintln!("{checked} JPEGs checked");
+        assert!(wrong.is_empty(), "sized unlike ffprobe: {wrong:?}");
+    }
+
+    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() { out.extend(walk(&p)) } else { out.push(p) }
+        }
+        out
     }
 }
