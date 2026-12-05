@@ -283,7 +283,8 @@ pub(crate) fn curve_extent(reach: f32, output_height_px: u32) -> u32 {
 /// A circle's full-volume bar, in pixels: from the hole to the rim of a
 /// square surface `size_px` across
 pub(crate) fn circle_extent(inner_radius: f32, size_px: u32) -> u32 {
-    ((1.0 - inner_radius) * 0.5 * size_px as f32).ceil() as u32
+    let radius = 0.5 * size_px as f32;
+    fma(-inner_radius, radius, radius).ceil() as u32
 }
 
 /// Whether drawing `frame` over the presented `prev` would change the picture
