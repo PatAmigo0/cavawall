@@ -1,6 +1,7 @@
 //! Query and control a running cavawall over its control socket.
 
 use cavawall::app_config::{self, WallpaperConfig};
+use cavawall::compositor::{self, Compositor, HyprState, Step};
 use cavawall::control::{request, Request, Response};
 use cavawall::curve;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -60,6 +61,17 @@ enum Command {
         #[command(subcommand)]
         action: ServiceAction,
     },
+    /// The compositor plugin, which draws the bars inside the compositor's own frame
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
+        /// Hyprland's, whichever compositor this session runs
+        #[arg(long, global = true, conflicts_with = "niri")]
+        hyprland: bool,
+        /// niri's: it has no plugin interface
+        #[arg(long, global = true)]
+        niri: bool,
+    },
     /// Print a shell completion script
     Completions { shell: Shell },
 }
@@ -70,6 +82,33 @@ enum ServiceAction {
     Install,
     /// Disable the unit and delete the one install wrote
     Remove,
+}
+
+#[derive(Subcommand)]
+enum PluginAction {
+    /// Add it through hyprpm, so it loads at every login that runs `hyprpm reload`
+    Install {
+        /// Build a checkout's plugin and load it for this session, without hyprpm
+        #[arg(long)]
+        build: bool,
+        /// The checkout --build builds; by default the one this binary came from
+        #[arg(long, requires = "build")]
+        source: Option<PathBuf>,
+        /// The repository hyprpm clones
+        #[arg(long, default_value = env!("CARGO_PKG_REPOSITORY"))]
+        repo: String,
+        /// Print the commands and run none of them
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Unload it now and take it out of hyprpm
+    Remove {
+        /// Print the commands and run none of them
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Whether it is added, enabled and loaded, and whether cavawall draws through it
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -389,6 +428,13 @@ fn main() {
             }
             return;
         }
+        Command::Plugin { action, hyprland, niri } => {
+            if let Err(e) = plugin(action, (*hyprland, *niri), cli.json) {
+                eprintln!("{name}: {e}");
+                exit(1);
+            }
+            return;
+        }
         Command::Restart => {
             // Reload re-execs the same image, so a rebuilt binary needs the
             // process replaced rather than refreshed
@@ -454,6 +500,7 @@ fn main() {
         | Command::Enable { .. }
         | Command::Log { .. }
         | Command::Service { .. }
+        | Command::Plugin { .. }
         | Command::Completions { .. } => {
             unreachable!("handled above")
         }
@@ -479,6 +526,152 @@ fn main() {
     };
 
     report(&cli, &response);
+}
+
+/// `plugin`: for the compositor named, or the session's
+fn plugin(action: &PluginAction, (hyprland, niri): (bool, bool), json: bool) -> Result<(), String> {
+    let compositor = match (hyprland, niri) {
+        (true, _) => Compositor::Hyprland,
+        (_, true) => Compositor::Niri,
+        _ => Compositor::of_session(|k| std::env::var(k).ok())
+            .ok_or("this session runs no compositor cavawall has a plugin for; --hyprland names one")?,
+    };
+    if let Some(why) = compositor.unsupported() {
+        return match action {
+            PluginAction::Status => {
+                print_lines(&[("compositor", compositor.name().to_owned()), ("plugin", why.to_owned())], json);
+                Ok(())
+            }
+            _ => Err(why.to_owned()),
+        };
+    }
+    let state = hypr_state();
+    match action {
+        PluginAction::Status => {
+            let version = Proc::new("hyprctl").args(["version", "-j"]).stdin(Stdio::null()).output().ok().and_then(|o| {
+                serde_json::from_slice::<serde_json::Value>(&o.stdout).ok()?.get("version")?.as_str().map(str::to_owned)
+            });
+            let mut lines = vec![("compositor", version.map_or_else(|| "Hyprland".to_owned(), |v| format!("Hyprland {v}")))];
+            lines.extend(state.report());
+            // What the running cavawall makes of it
+            if let Some(data) = request(&Request::Status).ok().and_then(|r| r.data) {
+                for (key, field) in [("presenter", "presenter"), ("connection", "plugin")] {
+                    if let Some(v) = data.get(field).and_then(|v| v.as_str()) {
+                        lines.push((key, v.to_owned()));
+                    }
+                }
+            }
+            print_lines(&lines, json);
+            Ok(())
+        }
+        PluginAction::Install { build, source, repo, dry_run } => {
+            let steps = if *build {
+                state.install_build(source.as_deref().unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR"))))?
+            } else {
+                state.install(repo)?
+            };
+            if steps.is_empty() {
+                println!("already loaded from hyprpm; `hyprpm update` rebuilds it when the repository moves on");
+                return Ok(());
+            }
+            run_plan(&steps, *dry_run)
+        }
+        PluginAction::Remove { dry_run } => {
+            let steps = state.remove();
+            if steps.is_empty() {
+                println!("not loaded and not in hyprpm: nothing to remove");
+                return Ok(());
+            }
+            run_plan(&steps, *dry_run)
+        }
+    }
+}
+
+/// Where the plugin stands on this session's Hyprland
+fn hypr_state() -> HyprState {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .zip(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE"))
+        .map(|(run, sig)| PathBuf::from(run).join("hypr").join(sig));
+    let loaded = dir.as_deref().and_then(compositor::hyprland_pid).and_then(compositor::loaded_file);
+    let hyprpm = on_path("hyprpm");
+    let listed = if hyprpm {
+        Proc::new("hyprpm")
+            .arg("list")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .and_then(|o| compositor::hyprpm_enabled(&String::from_utf8_lossy(&o.stdout)))
+    } else {
+        None
+    };
+    HyprState { loaded, hyprpm, listed, hyprpm_file: HyprState::hyprpm_file_for(&user_name()) }
+}
+
+/// The login name hyprpm files its plugins under
+fn user_name() -> String {
+    // SAFETY: getpwuid returns null or a record in static storage, read at
+    // once on this, the only thread
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if !pw.is_null() && !(*pw).pw_name.is_null() {
+            return std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned();
+        }
+    }
+    std::env::var("USER").unwrap_or_default()
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+/// Run a plan step by step, stopping at the first failure. A step that may
+/// ask for a password needs a terminal, checked before anything runs
+fn run_plan(steps: &[Step], dry: bool) -> Result<(), String> {
+    use std::io::IsTerminal as _;
+    if !dry && steps.iter().any(|s| matches!(s, Step::Run { terminal: true, .. })) && !std::io::stdin().is_terminal() {
+        return Err("hyprpm asks for a password here; run this from a terminal".to_owned());
+    }
+    for step in steps {
+        match step {
+            Step::Run { argv, .. } => {
+                println!("$ {}", compositor::shell_words(argv));
+                if dry {
+                    continue;
+                }
+                let status = Proc::new(&argv[0]).args(&argv[1..]).status().map_err(|e| format!("cannot run {}: {e}", argv[0]))?;
+                if !status.success() {
+                    return Err(format!("`{}` failed ({status})", compositor::shell_words(argv)));
+                }
+            }
+            Step::Verify(file) if dry => println!("# then checks that Hyprland mapped {}", file.display()),
+            Step::Verify(file) => {
+                if let Some((loaded, _)) = hypr_state().loaded {
+                    println!("loaded {loaded}");
+                    continue;
+                }
+                // Loading it directly names the reason a reload kept quiet about
+                let said = Proc::new("hyprctl").args(["plugin", "load"]).arg(file).stdin(Stdio::null()).output().map_or_else(
+                    |e| e.to_string(),
+                    |o| String::from_utf8_lossy(if o.stdout.is_empty() { &o.stderr } else { &o.stdout }).trim().to_owned(),
+                );
+                let fix = if said.to_lowercase().contains("mismatch") { "; `hyprpm update -f` rebuilds it for this Hyprland" } else { "" };
+                return Err(format!("Hyprland did not load it: {said}{fix}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_lines(lines: &[(&str, String)], json: bool) {
+    if json {
+        let map: serde_json::Map<String, serde_json::Value> = lines.iter().map(|(k, v)| ((*k).to_owned(), v.clone().into())).collect();
+        println!("{}", serde_json::Value::Object(map));
+    } else {
+        for (k, v) in lines {
+            println!("{k:<15} {v}");
+        }
+    }
 }
 
 fn report(cli: &Cli, response: &Response) {

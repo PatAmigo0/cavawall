@@ -6,6 +6,7 @@
 //! renderer consumes
 pub mod app_config;
 pub mod cava;
+pub mod compositor;
 pub mod control;
 pub mod curve;
 pub mod log;

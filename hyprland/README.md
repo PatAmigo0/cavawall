@@ -2,7 +2,14 @@
 
 | Install | Or by hand |
 |---|---|
-| `hyprpm add <this repository>`, `hyprpm enable cavawall` | `make`, then `hyprctl plugin load $PWD/cavawall.so` |
+| `cavawall plugin install`, from a terminal: hyprpm adds, enables and loads it | `cavawall plugin install --build`: this checkout's, for the session |
+
+`cavawall plugin status` says whether hyprpm has it, whether Hyprland loaded
+it and whether cavawall draws through it; `remove` unloads it and takes it
+out of hyprpm. `--dry-run` prints the commands instead. A plugin hyprpm
+enables loads at login only where the session runs `hyprpm reload`. After
+install, cavawall checks Hyprland really mapped it, since `hyprpm reload` can
+report a plugin loaded that Hyprland refused, and says why when it did not.
 
 cavawall connects when the plugin's socket appears, whether at its own start
 or later, and draws on its own surface while there is none or after the

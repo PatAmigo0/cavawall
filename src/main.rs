@@ -1115,7 +1115,7 @@ impl AppState {
     /// rebuilt since, for `status`
     fn plugin_file(&self) -> Option<String> {
         let plugin::Presence::Connected { hyprland: Some(pid) } = self.plugin_presence else { return None };
-        let (file, replaced) = plugin::loaded_file(pid)?;
+        let (file, replaced) = cavawall::compositor::loaded_file(pid)?;
         Some(if replaced { format!("{file} (rebuilt since it loaded; load it again to use the new one)") } else { file })
     }
 

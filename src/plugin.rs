@@ -23,8 +23,6 @@ const T_R16UI: u32 = 1;
 const T_RGBA8: u32 = 2;
 /// Height slots in the ring: the plugin reads the newest while the next fills
 const SLOTS: u32 = 3;
-/// The plugin's file name, as Hyprland maps it
-const FILE: &str = "cavawall.so";
 
 /// Where the plugin listens once loaded, beside Hyprland's own sockets. None
 /// away from Hyprland
@@ -83,23 +81,6 @@ pub fn open(socket: &Path) -> (Option<Link>, Presence) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => (None, Presence::Absent),
         Err(e) => (None, Presence::Refused(e.to_string())),
     }
-}
-
-/// The plugin's file as Hyprland mapped it, read from its memory map, and
-/// whether that file has been replaced on disk since it loaded
-pub fn loaded_file(hyprland: i32) -> Option<(String, bool)> {
-    find_mapped(&std::fs::read_to_string(format!("/proc/{hyprland}/maps")).ok()?)
-}
-
-/// The plugin's line in a `/proc/<pid>/maps`, whose path is everything from
-/// the first slash
-fn find_mapped(maps: &str) -> Option<(String, bool)> {
-    maps.lines().find_map(|line| {
-        let path = &line[line.find('/')?..];
-        let file = path.strip_suffix(" (deleted)");
-        let name = Path::new(file.unwrap_or(path)).file_name()?;
-        (name == FILE).then(|| (file.unwrap_or(path).to_owned(), file.is_some()))
-    })
 }
 
 /// One uniform as the plugin sets it: its GL type code and raw values
@@ -484,23 +465,6 @@ fn send(socket: i32, data: &[u8], fds: &[i32]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_plugin_is_found_in_hyprlands_memory_map() {
-        let maps = "\
-7f10a000-7f10b000 r--p 00000000 103:02 1234   /usr/lib/libc.so.6
-7f20a000-7f20b000 r--p 00000000 103:02 5678   /var/cache/hyprpm/u/hyprexpo/hyprexpo.so
-7f30a000-7f30b000 r-xp 00001000 103:02 9012   /var/cache/hyprpm/u/cavawall/cavawall.so
-";
-        assert_eq!(find_mapped(maps), Some(("/var/cache/hyprpm/u/cavawall/cavawall.so".to_owned(), false)));
-    }
-
-    #[test]
-    fn a_plugin_rebuilt_since_it_loaded_is_marked() {
-        let maps = "7f30a000-7f30b000 r-xp 00001000 103:02 9012   /home/u/cavawall/hyprland/cavawall.so (deleted)\n";
-        assert_eq!(find_mapped(maps), Some(("/home/u/cavawall/hyprland/cavawall.so".to_owned(), true)));
-        assert_eq!(find_mapped("7f10a000-7f10b000 r--p 00000000 103:02 1 /usr/lib/notcavawall.so\n"), None);
-    }
 
     #[test]
     fn status_says_why_frames_skip_the_plugin() {

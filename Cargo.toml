@@ -2,6 +2,7 @@
 name = "cavawall"
 version = "0.6.0"
 license = "GPL-3.0-or-later"
+repository = "https://github.com/PatAmigo0/cavawall"
 edition = "2024"
 
 [[bin]]
