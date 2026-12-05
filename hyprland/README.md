@@ -26,7 +26,8 @@ everything (shader sources, uniforms, storage buffers, textures, a ring of
 height slots) and an eventfd it writes after each frame. A new setup
 replaces the old; closing the socket clears the bars. The plugin closes it
 when it refuses a setup or cannot build it, and cavawall goes back to its
-surface.
+surface. It refuses any setup naming something outside the memory or
+smaller than GL reads, so a broken cavawall cannot crash the compositor.
 
 - Shaders are GLSL ES 3.20. Attribute 0 is the unit quad
   `[0,1, 1,1, 0,0, 1,0]` and attribute 1 one normalised u16 height per

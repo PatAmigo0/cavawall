@@ -74,6 +74,47 @@ namespace {
         return p ? std::string(p, b.length) : std::string();
     }
 
+    bool fits(const cava::SBlob& b) {
+        return at<uint8_t>(b.offset, b.length) != nullptr;
+    }
+
+    size_t texelBytes(cava::eTexture format) {
+        switch (format) {
+            case cava::T_R16UI: return 2;
+            case cava::T_RGBA8: return 4;
+        }
+        return 0;
+    }
+
+    // Everything the setup points at lies inside the memory and is as large as
+    // GL will read, so a bad setup is refused before a draw reads past it
+    bool sane(const cava::SSetup& s) {
+        const auto& h = s.heights;
+        if (h.slots == 0 || h.bars == 0 || h.sequence % alignof(uint64_t) != 0 || !at<uint64_t>(h.sequence) ||
+            !at<uint16_t>(h.offset, size_t(h.slots) * h.bars))
+            return false;
+        if (!fits(s.monitor) || !fits(s.vertex) || !fits(s.fragment))
+            return false;
+        const auto* uniforms = at<cava::SUniform>(s.uniformsAt, s.uniforms);
+        const auto* buffers  = at<cava::SBuffer>(s.buffersAt, s.buffers);
+        const auto* textures = at<cava::STexture>(s.texturesAt, s.textures);
+        if ((s.uniforms && !uniforms) || (s.buffers && !buffers) || (s.textures && !textures))
+            return false;
+        for (uint32_t i = 0; i < s.uniforms; i++)
+            if (!fits(uniforms[i].name) || !at<uint32_t>(uniforms[i].values.offset, uniforms[i].count))
+                return false;
+        for (uint32_t i = 0; i < s.buffers; i++)
+            if (!fits(buffers[i].data))
+                return false;
+        for (uint32_t i = 0; i < s.textures; i++) {
+            const auto&  t     = textures[i];
+            const size_t texel = texelBytes(t.format);
+            if (texel == 0 || !fits(t.data) || t.data.length < size_t(t.width) * t.height * texel)
+                return false;
+        }
+        return true;
+    }
+
     PHLMONITOR target() {
         for (const auto& m : State::monitorState()->monitors())
             if (m && m->m_name == g_client.monitor)
@@ -422,23 +463,24 @@ namespace {
             munmap(const_cast<uint8_t*>(c.shm), c.shmSize);
         c.shm = nullptr;
         std::memcpy(&c.setup, msg + 1, sizeof(cava::SSetup));
-        struct stat st = {};
-        fstat(fds[0], &st);
-        void* map = mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, fds[0], 0);
+        struct stat st    = {};
+        const bool  sized = fstat(fds[0], &st) == 0 && st.st_size > 0;
+        const void* map   = sized ? mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, fds[0], 0) : MAP_FAILED;
         close(fds[0]);
         c.frames = fds[1];
         for (size_t i = 2; i < fds.size(); i++)
             close(fds[i]);
-        if (map == MAP_FAILED || c.setup.version != cava::VERSION) {
-            Log::logger->log(Log::ERR, std::format("[cavawall] setup refused: version {} or no memory; cavawall draws on its own surface", c.setup.version));
-            if (map != MAP_FAILED)
-                munmap(map, st.st_size);
+        if (map != MAP_FAILED) {
+            c.shm     = static_cast<const uint8_t*>(map);
+            c.shmSize = st.st_size;
+        }
+        if (map == MAP_FAILED || c.setup.version != cava::VERSION || !sane(c.setup)) {
+            Log::logger->log(Log::ERR,
+                             std::format("[cavawall] setup refused: version {}, unmapped memory or a part outside it; cavawall draws on its own surface", c.setup.version));
             // Closing is how cavawall hears no: it goes back to its surface
             disconnect();
             return;
         }
-        c.shm     = static_cast<const uint8_t*>(map);
-        c.shmSize = st.st_size;
         c.monitor = text(c.setup.monitor);
         c.hidden  = false;
         c.framesSource = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, c.frames, WL_EVENT_READABLE, onFrame, nullptr);
@@ -500,6 +542,16 @@ APICALL EXPORT std::string PLUGIN_API_VERSION() {
     return HYPRLAND_API_VERSION;
 }
 
+namespace {
+    // Load fails with no socket left open behind it
+    [[noreturn]] void refuseLoad(const std::string& why) {
+        if (g_listen >= 0)
+            close(g_listen);
+        g_listen = -1;
+        throw std::runtime_error("[cavawall] " + why);
+    }
+}
+
 APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     PHANDLE = handle;
     if (std::string(__hyprland_api_get_hash()) != __hyprland_api_get_client_hash())
@@ -509,14 +561,16 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     const char* sig     = getenv("HYPRLAND_INSTANCE_SIGNATURE");
     if (!runtime || !sig)
         throw std::runtime_error("[cavawall] no XDG_RUNTIME_DIR or HYPRLAND_INSTANCE_SIGNATURE");
-    g_path   = std::string(runtime) + "/hypr/" + sig + "/.cavawall.sock";
-    g_listen = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    g_path           = std::string(runtime) + "/hypr/" + sig + "/.cavawall.sock";
     sockaddr_un addr = {};
-    addr.sun_family  = AF_UNIX;
-    std::strncpy(addr.sun_path, g_path.c_str(), sizeof addr.sun_path - 1);
+    if (g_path.size() >= sizeof addr.sun_path)
+        refuseLoad("the socket path is too long: " + g_path);
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, g_path.c_str(), g_path.size() + 1);
+    g_listen = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     unlink(g_path.c_str());
-    if (bind(g_listen, reinterpret_cast<sockaddr*>(&addr), sizeof addr) < 0 || listen(g_listen, 2) < 0)
-        throw std::runtime_error("[cavawall] cannot listen on " + g_path);
+    if (g_listen < 0 || bind(g_listen, reinterpret_cast<sockaddr*>(&addr), sizeof addr) < 0 || listen(g_listen, 2) < 0)
+        refuseLoad("cannot listen on " + g_path);
     chmod(g_path.c_str(), 0600);
     g_listenSource = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, g_listen, WL_EVENT_READABLE, onListen, nullptr);
 
