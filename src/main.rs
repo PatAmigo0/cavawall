@@ -226,6 +226,28 @@ fn bar_geometry(bar_count: u32, gap: f32) -> (f32, f32) {
     (bar_width, bar_width * (1.0 + gap))
 }
 
+/// Pixels per logical pixel across an output: its current mode's width, the
+/// panel's way round, over its logical width
+fn output_scale(mode: (i32, i32), logical_width: i32, transform: wl_output::Transform) -> f64 {
+    use wl_output::Transform as T;
+    if logical_width <= 0 {
+        return 1.0;
+    }
+    let pixels = if matches!(transform, T::_90 | T::_270 | T::Flipped90 | T::Flipped270) { mode.1 } else { mode.0 };
+    f64::from(pixels) / f64::from(logical_width)
+}
+
+/// `v` logical pixels in a surface's own, `scale` of them to each
+fn to_px(v: u32, scale: f64) -> u32 {
+    (f64::from(v) * scale).round() as u32
+}
+
+/// `v` of a surface's own pixels in logical ones. Undoes `to_px` exactly at a
+/// scale of 1 or more, which the plugin's region and a configure rely on
+fn to_logical(v: u32, scale: f64) -> u32 {
+    (f64::from(v) / scale).round() as u32
+}
+
 /// `[circle]` with every default filled in, so the GL setup and the placement
 /// path both read plain values rather than `Option`s
 #[derive(Clone, Copy)]
@@ -769,6 +791,14 @@ struct AppState {
     /// Logical size that surface was built for, so an unrelated output
     /// property change does not tear it down and rebuild it for nothing
     placed_size: Option<(i32, i32)>,
+    /// Surface pixels per logical one: the monitor's own when drawing sharp,
+    /// else 1
+    scale: f64,
+    /// `general.sharp`; without a viewporter too, the compositor scales a
+    /// logical buffer
+    sharp: bool,
+    viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
+    viewport: Option<wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport>,
     /// False until the startup roundtrip has enumerated every output. Outputs
     /// are announced one at a time, so acting on the first one to arrive meant
     /// placing on the laptop panel and then moving to the external monitor a
@@ -918,6 +948,9 @@ impl AppState {
                     "outputs": self.output_state.outputs().filter_map(|o| self.output_state.info(&o)?.name).collect::<Vec<_>>(),
                     "on_fullscreen": self.on_fullscreen,
                     "output_size": self.placed_size,
+                    // Surface pixels per logical one: above 1 only when sharp on a scaled monitor
+                    "scale": self.scale,
+                    "surface_px": [self.width, self.height],
                     "bars": self.bar_count,
                     "bars_from": self.bars_from,
                     "palette": self.palette_from,
@@ -1046,9 +1079,12 @@ impl AppState {
     /// Hand the plugin what the surface would show, read back from the GL
     /// state the surface draws with. Whenever that state changes
     fn send_scene(&mut self) {
+        // Placed in logical pixels; the shaders count in the surface's own
+        let (o, logical) = (self.surface_origin, |v: u32| self.logical(v) as i32);
+        let region = [logical(o.0), logical(o.1), logical(self.width), logical(self.height)];
+        let pixels = [self.width, self.height];
         let (Some(link), Some(sources), Some(monitor)) = (&mut self.link, &self.es_sources, &self.placed_on) else { return };
-        let region = [self.surface_origin.0 as i32, self.surface_origin.1 as i32, self.width as i32, self.height as i32];
-        let mut scene = plugin::Scene::new(monitor.clone(), region, sources.clone(), self.bar_count);
+        let mut scene = plugin::Scene::new(monitor.clone(), (region, pixels), sources.clone(), self.bar_count);
         // SAFETY: a context is current, and the program is the one linked at
         // startup
         unsafe { scene.capture(self.program) };
@@ -1372,7 +1408,9 @@ impl AppState {
             self.hide();
             return;
         };
-        if self.placed_on.as_deref() == Some(name.as_str()) && self.placed_size == info.logical_size
+        if self.placed_on.as_deref() == Some(name.as_str())
+            && self.placed_size == info.logical_size
+            && (self.sharp_scale(&info) - self.scale).abs() < f64::EPSILON
         {
             return; // already there, same size - nothing worth rebuilding for
         }
@@ -1523,6 +1561,24 @@ impl AppState {
         }
     }
 
+    /// Surface pixels per logical one on `info`: the monitor's own when it is
+    /// scaled up and `sharp` is on, else 1 and the compositor scales the surface
+    fn sharp_scale(&self, info: &OutputInfo) -> f64 {
+        let (Some((logical, _)), Some(mode)) = (info.logical_size, info.modes.iter().find(|m| m.current)) else { return 1.0 };
+        let scale = output_scale(mode.dimensions, logical, info.transform);
+        if self.sharp && self.viewporter.is_some() && scale > 1.0 { scale } else { 1.0 }
+    }
+
+    /// Logical pixels in the surface's own
+    fn px(&self, v: u32) -> u32 {
+        to_px(v, self.scale)
+    }
+
+    /// The surface's own pixels in logical ones
+    fn logical(&self, v: u32) -> u32 {
+        to_logical(v, self.scale)
+    }
+
     /// Build a fresh layer surface on `output` and start drawing to it
     ///
     /// Moving is always a rebuild: a layer surface belongs to the output it was
@@ -1537,8 +1593,9 @@ impl AppState {
         let Some(logical_size) = info.logical_size else {
             return;
         };
+        self.scale = self.sharp_scale(info);
         if debug_enabled() {
-            say!("placing on {name} ({}x{})", logical_size.0, logical_size.1);
+            say!("placing on {name} ({}x{}, drawn at scale {:.3})", logical_size.0, logical_size.1, self.scale);
         }
         if self.audio_paused {
             self.audio.set_active(true);
@@ -1556,6 +1613,14 @@ impl AppState {
         // Kept alive until EGL has moved off it: dropping a LayerSurface
         // destroys its wl_surface too, and the EGL window still points there
         let old_layer = std::mem::replace(&mut self.layer_surface, fresh);
+        // Sharp, the buffer is the monitor's own pixels and this lays it over
+        // the logical size the compositor places the surface at
+        let old_viewport = self.viewport.take();
+        if self.scale > 1.0 {
+            self.viewport = self.viewporter.as_ref().map(|v| v.get_viewport(&self.surface, qh, wayland::ViewData));
+        }
+        // Placed in logical pixels, as the compositor takes them; the
+        // surface's own follow at the end
         self.width = logical_size.0 as u32;
         self.height = logical_size.1 as u32;
         // same empty input region as at startup - the surface is
@@ -1652,7 +1717,19 @@ impl AppState {
         };
         self.surface.commit();
         drop(input_region);
+        // From here on in the surface's own pixels: what is drawn, the
+        // shaders' uniforms and the curve's mapping
+        let requested = (self.px(requested.0), self.px(requested.1));
+        (self.width, self.height) = requested;
+        self.surface_origin = (self.px(self.surface_origin.0), self.px(self.surface_origin.1));
+        if self.mode == Mode::Curve {
+            self.curve_output = (self.px(self.curve_output.0), self.px(self.curve_output.1));
+            self.curve_box = self.curve_box.map(|(left, top, w, h)| (self.px(left), self.px(top), self.px(w), self.px(h)));
+        }
         self.rebind_egl(requested);
+        if let Some(view) = old_viewport {
+            view.destroy();
+        }
         // Role object first, then its wl_surface; SCTK's drop does both
         drop(old_layer);
         // A fresh surface carries no frame callback and nothing parked. The

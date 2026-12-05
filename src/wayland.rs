@@ -1,6 +1,20 @@
 //! Wayland protocol handlers for `AppState`.
 
 use super::*;
+use smithay_client_toolkit::dispatch2::Dispatch2;
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+
+/// User data of the viewporter and of each viewport. Neither sends events
+#[derive(Default)]
+pub struct ViewData;
+
+impl Dispatch2<wp_viewporter::WpViewporter, AppState> for ViewData {
+    fn event(&self, _: &mut AppState, _: &wp_viewporter::WpViewporter, _: wp_viewporter::Event, _: &Connection, _: &QueueHandle<AppState>) {}
+}
+
+impl Dispatch2<wp_viewport::WpViewport, AppState> for ViewData {
+    fn event(&self, _: &mut AppState, _: &wp_viewport::WpViewport, _: wp_viewport::Event, _: &Connection, _: &QueueHandle<AppState>) {}
+}
 
 impl OutputHandler for AppState {
     fn output_state(&mut self) -> &mut OutputState {
@@ -143,10 +157,17 @@ impl LayerShellHandler for AppState {
         }
         // Zero on an axis leaves the size to the client; every surface here
         // asks for an explicit one, so keep what is already there
-        let width = if configure.new_size.0 > 0 { configure.new_size.0 } else { self.width };
-        let height = if configure.new_size.1 > 0 { configure.new_size.1 } else { self.height };
+        let granted = (
+            if configure.new_size.0 > 0 { configure.new_size.0 } else { self.logical(self.width).max(1) },
+            if configure.new_size.1 > 0 { configure.new_size.1 } else { self.logical(self.height).max(1) },
+        );
+        let (width, height) = (self.px(granted.0).max(1), self.px(granted.1).max(1));
         if debug_enabled() {
-            say!("configure {width}x{height} on {:?}", self.placed_on);
+            say!("configure {}x{} on {:?}, drawn at {width}x{height}", granted.0, granted.1, self.placed_on);
+        }
+        // With the next buffer: the monitor's pixels, laid over the logical size
+        if let Some(view) = &self.viewport {
+            view.set_destination(granted.0 as i32, granted.1 as i32);
         }
         self.width = width;
         self.height = height;
@@ -209,7 +230,7 @@ impl LayerShellHandler for AppState {
                 }
             }
             let output = self.placed_size.map_or((self.width, self.height), |(w, h)| {
-                (w.max(1) as u32, h.max(1) as u32)
+                (self.px(w.max(1) as u32), self.px(h.max(1) as u32))
             });
             gl::Uniform2f(self.surface_px_location, self.width as f32, self.height as f32);
             gl::Uniform2f(self.output_px_location, output.0 as f32, output.1 as f32);

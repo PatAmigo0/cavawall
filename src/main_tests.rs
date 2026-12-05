@@ -368,6 +368,29 @@
         BarPlacement { left, span, baseline, reach, down, mirror: false }
     }
 
+    #[test]
+    fn a_monitor_at_1_2_has_1_2_pixels_per_logical_one() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(close(output_scale((1920, 1080), 1600, wl_output::Transform::Normal), 1.2));
+        assert!(close(output_scale((1920, 1080), 1920, wl_output::Transform::Normal), 1.0));
+        // On its side the panel's height runs across the desktop
+        assert!(close(output_scale((1920, 1080), 900, wl_output::Transform::_90), 1.2));
+        assert!(close(output_scale((1920, 1080), 900, wl_output::Transform::Flipped270), 1.2));
+        assert!(close(output_scale((1920, 1080), 0, wl_output::Transform::Normal), 1.0), "no logical width, no scale");
+    }
+
+    /// The plugin's region and a configure's kept size go to logical and back
+    #[test]
+    fn logical_sizes_survive_the_trip_through_surface_pixels() {
+        for scale in [1.0, 1.15, 1.2, 1.25, 4.0 / 3.0, 1.5, 1.6, 1.75, 2.0, 2.4, 3.0] {
+            for v in 0..4000 {
+                assert_eq!(to_logical(to_px(v, scale), scale), v, "{v} at {scale}");
+            }
+        }
+        assert_eq!(to_px(1600, 1.2), 1920);
+        assert_eq!(to_px(975, 1.2), 1170);
+    }
+
     /// No placement set is the row cavawall always drew: full width, standing
     /// on the bottom edge, anchored there so it follows a resize by itself
     #[test]

@@ -26,9 +26,10 @@ everything (shader sources, uniforms, storage buffers, textures, a ring of
 height slots) and an eventfd it writes after each frame. A new setup
 replaces the old; closing the socket clears the bars. The plugin closes it
 when it refuses a setup or cannot build it, and cavawall goes back to its
-surface. It refuses a setup whose memory is not sealed against shrinking,
-or that names anything outside the memory, past its bounds or smaller than
-GL reads, so a broken cavawall cannot crash the compositor. It draws only
+surface. It refuses a setup of another protocol version, whatever its
+length, one whose memory is not sealed against shrinking, and one that
+names anything outside the memory, past its bounds or smaller than GL
+reads, so a broken cavawall cannot crash the compositor. It draws only
 inside the frame's damage, as Hyprland's own elements do.
 
 - Shaders are GLSL ES 3.20. Attribute 0 is the unit quad
@@ -39,7 +40,9 @@ inside the frame's damage, as Hyprland's own elements do.
   maps `gl_FragCoord` back onto the surface with `FragMap`
   (`plugin::es_source` adds both).
 - The region is in logical pixels from the monitor's top left; the plugin
-  draws it at the monitor's scale.
+  draws it at the monitor's scale. `pixelW` and `pixelH` are its size in
+  the pixels the shaders count in, the monitor's own when cavawall draws
+  sharp, and `FragMap` maps onto those.
 
 ## State
 

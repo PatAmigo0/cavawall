@@ -12,7 +12,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MSG_SETUP: u8 = b'S';
 const MSG_HIDE: u8 = b'H';
 const MSG_REFUSED: u8 = b'R';
@@ -115,6 +115,8 @@ pub struct Scene {
     pub monitor: String,
     /// Logical pixels on the monitor, from its top left
     pub region: [i32; 4],
+    /// The region's size in the pixels the shaders count in
+    pub pixels: [u32; 2],
     pub vertex: String,
     pub fragment: String,
     pub bars: u32,
@@ -124,8 +126,8 @@ pub struct Scene {
 }
 
 impl Scene {
-    pub fn new(monitor: String, region: [i32; 4], (vertex, fragment): (String, String), bars: u32) -> Self {
-        Self { monitor, region, vertex, fragment, bars, uniforms: Vec::new(), buffers: Vec::new(), textures: Vec::new() }
+    pub fn new(monitor: String, (region, pixels): ([i32; 4], [u32; 2]), (vertex, fragment): (String, String), bars: u32) -> Self {
+        Self { monitor, region, pixels, vertex, fragment, bars, uniforms: Vec::new(), buffers: Vec::new(), textures: Vec::new() }
     }
 
     /// The program's uniforms, the storage buffers bound for it and the
@@ -354,7 +356,7 @@ impl Link {
         let mut setup = vec![MSG_SETUP];
         let region = scene.region.map(i32::cast_unsigned);
         let fields = [
-            VERSION, monitor[0], monitor[1], region[0], region[1], region[2], region[3], vertex[0], vertex[1], fragment[0], fragment[1],
+            VERSION, monitor[0], monitor[1], region[0], region[1], region[2], region[3], scene.pixels[0], scene.pixels[1], vertex[0], vertex[1], fragment[0], fragment[1],
             heights, SLOTS, scene.bars, 0, scene.uniforms.len() as u32, scene.buffers.len() as u32, scene.textures.len() as u32,
             uniforms_at, buffers_at, textures_at,
         ];

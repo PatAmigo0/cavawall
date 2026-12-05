@@ -290,6 +290,7 @@ per-wallpaper settings to `wallpapers/<key>.toml` beside it. The annotated
 | `general.channels`, `general.mono_option` | `mono` for one sweep across every bar; stereo mirrors the halves |
 | `general.audio_source` | what to capture: `<sink>.monitor` or a source; omit for the default output |
 | `general.sleep_timer` | seconds of silence before the analysis sleeps; the first sound wakes it at once |
+| `general.sharp` | `true` (default) draws a scaled monitor at its own pixels, so edges stay sharp; `false` draws the logical size and lets the compositor scale it up, softer and 1/scale² the pixels |
 | `bars.amount`, `bars.gap`, `bars.max_height` | count, gap as a fraction of a bar, height |
 | `bars.left`, `bars.span`, `bars.baseline`, `bars.grow` | place the row anywhere; `grow = "down"` hangs it |
 | `bars.radius`, `bars.blocks`, `bars.mirror`, `bars.gradient` | styles |

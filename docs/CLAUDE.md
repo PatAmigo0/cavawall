@@ -218,6 +218,16 @@ the frame clock's deadline.
   That is safe only because `gradient_buffer()` uploads a lone configured stop
   twice; do not "optimise" that duplication away.
 
+## Pixels and scale
+
+**After `place_on`, every size is the surface's own pixels**: `width`,
+`height`, `surface_origin`, `curve_output`, `curve_box` and the uniforms
+built from them. Sharp on a scaled monitor, those are the monitor's pixels.
+Only what the compositor is told stays logical: the layer-shell size and
+margins, the viewport destination and the plugin's region (`logical()`).
+Placement is computed in logical pixels and converted once at the end of
+`place_on` (`px()`), so a margin lands where Hyprland puts it.
+
 ## The Hyprland plugin
 
 **`hyprland/` draws the bars inside Hyprland's frame when it is loaded, and

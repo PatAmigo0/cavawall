@@ -55,6 +55,10 @@ background_color = { hex = "#000000", alpha = 0.0 }
 # repository), the compositor draws the bars in its own frame and cavawall
 # draws nothing itself. false keeps cavawall's own surface
 # plugin = true
+# On a scaled monitor, draw at its own pixels so bar edges stay sharp: scale
+# squared as many pixels, 1.44 times at 1.2. false draws at the logical size
+# and the compositor scales it up, a little soft. The plugin is sharp either way
+# sharp = true
 
 [bars]
 amount = 76

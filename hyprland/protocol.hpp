@@ -5,7 +5,7 @@
 #include <cstdint>
 
 namespace cava {
-    constexpr uint32_t VERSION = 1;
+    constexpr uint32_t VERSION = 2;
 
     // Offsets are bytes from the start of the shared memory
     struct SBlob {
@@ -61,6 +61,7 @@ namespace cava {
         // top left; drawn at the monitor's own resolution
         SBlob    monitor;
         int32_t  x, y, w, h;
+        uint32_t pixelW, pixelH; // the region in the pixels the shaders count in
         SBlob    vertex, fragment; // GLSL ES 3.20 sources
         SHeights heights;
         uint32_t uniforms, buffers, textures; // counts

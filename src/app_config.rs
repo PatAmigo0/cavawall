@@ -718,6 +718,9 @@ pub struct GeneralConfig {
     /// On Hyprland with cavawall's plugin loaded, it draws the bars inside the
     /// compositor's own frame; false keeps cavawall's own surface
     pub plugin: Option<bool>,
+    /// On a scaled monitor, draw at its own pixels so bar edges stay sharp;
+    /// false draws the logical size and the compositor scales it up, softer
+    pub sharp: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

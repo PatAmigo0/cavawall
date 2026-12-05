@@ -112,7 +112,8 @@ namespace {
         if (h.slots == 0 || h.slots > MAX_SLOTS || h.bars == 0 || h.bars > MAX_BARS || !at<uint64_t>(h.sequence) ||
             !at<uint16_t>(h.offset, size_t(h.slots) * h.bars))
             return false;
-        if (s.w <= 0 || s.h <= 0 || !fits(s.monitor) || !fits(s.vertex) || !fits(s.fragment))
+        if (s.w <= 0 || s.h <= 0 || s.pixelW == 0 || s.pixelW > MAX_SIDE || s.pixelH == 0 || s.pixelH > MAX_SIDE || !fits(s.monitor) ||
+            !fits(s.vertex) || !fits(s.fragment))
             return false;
         if (s.uniforms > MAX_UNIFORMS || s.buffers > MAX_BUFFERS || s.textures > MAX_TEXTURES)
             return false;
@@ -498,8 +499,8 @@ namespace {
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         glUseProgram(c.program);
         // Surface pixels count up from its bottom left. The box's own size in
-        // each, not 1/scale: rounded at a fractional scale, those differ
-        const std::array<float, 4> fragMap = {float(x), float(y + h), float(double(s.w) / std::max(w, 1)), float(-double(s.h) / std::max(h, 1))};
+        // each, not a scale: rounded at a fractional scale, those differ
+        const std::array<float, 4> fragMap = {float(x), float(y + h), float(double(s.pixelW) / std::max(w, 1)), float(-double(s.pixelH) / std::max(h, 1))};
         if (c.fragMap >= 0 && fragMap != c.fragMapSet) {
             glUniform4f(c.fragMap, fragMap[0], fragMap[1], fragMap[2], fragMap[3]);
             c.fragMapSet = fragMap;
@@ -564,9 +565,7 @@ namespace {
     };
 
     // Why a mapped setup cannot be drawn, or empty when it can
-    std::string refusal(int memfd, const cava::SSetup& s) {
-        if (s.version != cava::VERSION)
-            return std::format("protocol version {}, this plugin speaks {}", s.version, cava::VERSION);
+    std::string_view refusal(int memfd, const cava::SSetup& s) {
         // A read past the end of memory that shrank under the mapping is a SIGBUS in the compositor
         const int seals = fcntl(memfd, F_GET_SEALS);
         if (seals < 0 || !(seals & F_SEAL_SHRINK))
@@ -578,9 +577,19 @@ namespace {
 
     void onSetup(const uint8_t* msg, size_t len, const std::vector<int>& fds) {
         auto& c = g_client;
-        if (len < 1 + sizeof(cava::SSetup) || fds.size() < 2) {
+        // Read before the length: another version's setup is another size
+        uint32_t version = 0;
+        if (len >= 1 + sizeof version)
+            std::memcpy(&version, msg + 1, sizeof version);
+        std::string unfit;
+        if (version != cava::VERSION)
+            unfit = std::format("protocol version {}, this plugin speaks {}", version, cava::VERSION);
+        else if (len < 1 + sizeof(cava::SSetup) || fds.size() < 2)
+            unfit = "the setup is cut short or came without its memory and eventfd";
+        if (!unfit.empty()) {
             for (const int fd : fds)
                 close(fd);
+            refuse(unfit);
             return;
         }
         damage();
