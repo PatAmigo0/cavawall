@@ -1,6 +1,6 @@
 //! Arithmetic whose best instruction depends on the target
 
-/// `a * b + c`, as one instruction where the target has FMA
+/// `a * b + c`, as one instruction where the target has FMA (aarch64 always does)
 ///
 /// `mul_add` is a single fused multiply-add where the target has FMA and a
 /// call into libm where it does not, which is far slower than the two
@@ -12,11 +12,11 @@
 #[inline(always)]
 #[must_use]
 pub const fn fma(a: f32, b: f32, c: f32) -> f32 {
-    #[cfg(target_feature = "fma")]
+    #[cfg(any(target_feature = "fma", target_arch = "aarch64"))]
     {
         a.mul_add(b, c)
     }
-    #[cfg(not(target_feature = "fma"))]
+    #[cfg(not(any(target_feature = "fma", target_arch = "aarch64")))]
     {
         a * b + c
     }
@@ -35,11 +35,11 @@ pub const fn lerp(a: f32, b: f32, t: f32) -> f32 {
 #[inline(always)]
 #[must_use]
 pub const fn fma64(a: f64, b: f64, c: f64) -> f64 {
-    #[cfg(target_feature = "fma")]
+    #[cfg(any(target_feature = "fma", target_arch = "aarch64"))]
     {
         a.mul_add(b, c)
     }
-    #[cfg(not(target_feature = "fma"))]
+    #[cfg(not(any(target_feature = "fma", target_arch = "aarch64")))]
     {
         a * b + c
     }

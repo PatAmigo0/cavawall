@@ -24,7 +24,7 @@ pub fn helper(name: &str) -> std::path::PathBuf {
         .and_then(|e| e.parent().map(std::path::Path::to_path_buf));
     dir.iter()
         .flat_map(|d| [d.join("../lib/cavawall").join(name), d.join(name)])
-        .find(|p| p.exists())
+        .find(|p| p.is_file())
         .unwrap_or_else(|| name.into())
 }
 
