@@ -310,6 +310,10 @@ fn set_disabled(image: Option<&Path>, off: bool) -> Result<String, String> {
 
 /// Errors to stderr, data to stdout, non-zero when the answer is no
 fn main() {
+    // A reader that stops early, as `head` does, ends this quietly instead of
+    // a panic in println
+    // SAFETY: restores the default disposition before any other thread exists
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let name = own_name();
     let command = || Cli::command().name(name).bin_name(name);
     let cli = Cli::from_arg_matches(&command().get_matches()).unwrap_or_else(|e| e.exit());
