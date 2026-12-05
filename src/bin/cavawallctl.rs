@@ -201,6 +201,15 @@ fn stop_running() -> bool {
         })
 }
 
+/// Waits up to 5s for a freshly started instance to answer. systemctl and
+/// spawn both return before it has opened its control socket
+fn answering() -> bool {
+    (0..50).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        request(&Request::Status).is_ok()
+    })
+}
+
 fn user_unit_path() -> std::path::PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
@@ -384,6 +393,10 @@ fn main() {
                 exit(1);
             }
             match launch() {
+                Ok(()) if !answering() => {
+                    eprintln!("{name}: started, but it has not answered in 5s; see `{name} log show`");
+                    exit(1);
+                }
                 Ok(()) => {
                     if !cli.json {
                         println!("restarted");
@@ -404,6 +417,10 @@ fn main() {
                 return;
             }
             match launch() {
+                Ok(()) if !answering() => {
+                    eprintln!("{name}: started, but it has not answered in 5s; see `{name} log show`");
+                    exit(1);
+                }
                 Ok(()) => {
                     if !cli.json {
                         println!("started");
