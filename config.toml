@@ -157,7 +157,12 @@ gap = 0.1
 # # Control points: [x, y] normalised, optionally a third value scaling the
 # # bars there - which is what makes a distant stretch carry shorter, thinner
 # # ones - and a fourth overriding the angle in degrees clockwise from up.
+# # They run in the order written, the first bar at the first point, so a
+# # path can turn back on itself.
 # points = [[0.53, 0.41, 1.0], [0.62, 0.33, 0.8], [0.99, 0.41, 0.6]]
+# # How the path turns at each point, in the same order: 0 (the default) is
+# # a smooth curve, 1 a corner, below 0 a wider swing.
+# tension = [0.0, 1.0, 0.0]
 
 [colors]
 # Gradient stops from a bar's base to the tip of a full one. Their ORDER

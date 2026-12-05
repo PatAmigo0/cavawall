@@ -566,7 +566,7 @@ pub(crate) fn run() {
         // of the occluders that cut it and its palette: the shader never
         // learns that paths exist
         let occlusion = cfg.occlusion();
-        let point = |p: &Vec<f32>| curve::Control { x: p[0], y: p[1], scale: 1.0, angle: None };
+        let point = |p: &Vec<f32>| curve::Control::at(p[0], p[1]);
         occluders = occlusion
             .shapes
             .iter()

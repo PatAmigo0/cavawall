@@ -116,9 +116,9 @@
     #[test]
     fn upright_ignores_the_slope() {
         let controls = vec![
-            curve::Control { x: 0.0, y: 0.9, scale: 1.0, angle: None },
-            curve::Control { x: 0.5, y: 0.2, scale: 1.0, angle: None },
-            curve::Control { x: 1.0, y: 0.8, scale: 1.0, angle: None },
+            curve::Control { x: 0.0, y: 0.9, scale: 1.0, angle: None, tension: 0.0 },
+            curve::Control { x: 0.5, y: 0.2, scale: 1.0, angle: None, tension: 0.0 },
+            curve::Control { x: 1.0, y: 0.8, scale: 1.0, angle: None, tension: 0.0 },
         ];
         for (s, _) in curve::resample(&controls, 16, false, true, 1.0) {
             assert_eq!(s.normal, [0.0, 1.0], "upright bar leaned");

@@ -30,34 +30,63 @@ pub struct Control {
     /// Degrees, clockwise from straight up, overriding the tangent-derived
     /// normal here. `None` follows the path
     pub angle: Option<f32>,
+    /// How the path turns here: 0 is the even curve, 1 a corner, below 0 a
+    /// wider swing. Scales the tangent by `1 - tension`
+    pub tension: f32,
 }
 
 impl Control {
+    /// A point with full-size bars, the path's own normal and an even turn
+    #[must_use]
+    pub const fn at(x: f32, y: f32) -> Self {
+        Self { x, y, scale: 1.0, angle: None, tension: 0.0 }
+    }
+
     /// NDC has y running the other way and both axes spanning -1..1
     pub(crate) const fn to_ndc(self) -> [f32; 2] {
         [fma(self.x, 2.0, -1.0), fma(self.y, -2.0, 1.0)]
     }
 }
 
-/// Catmull-Rom through `p1`..`p2`, with `p0`/`p3` as the neighbouring tangent
-/// controls. Chosen over Bezier because it passes THROUGH its control points:
-/// a point clicked on a ridge is on the ridge, with no handles to tune
+/// One segment of the path as a cubic per axis, `((a t + b) t + c) t + d`
 ///
-/// Evaluated by Horner's method
-///
-/// Horner is 3 multiplies and 3 adds per axis against 6 and 5 for the expanded
-/// polynomial, needs no `t2`/`t3`, and rounds once per step instead of twice.
-/// Each step is also exactly the shape FMA wants
-fn catmull_rom(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], t: f32) -> [f32; 2] {
-    let mut out = [0.0; 2];
-    for i in 0..2 {
-        let a = fma(3.0, p1[i] - p2[i], p3[i] - p0[i]);
-        let b = fma(2.0, p0[i], fma(-5.0, p1[i], fma(4.0, p2[i], -p3[i])));
-        let c = -p0[i] + p2[i];
-        let d = 2.0 * p1[i];
-        out[i] = 0.5 * fma(fma(fma(a, t, b), t, c), t, d);
+/// Hermite through `p1` and `p2` with the Catmull-Rom tangents scaled by
+/// `1 - tension` at each end. It passes through every point, so a point
+/// clicked on a ridge stays on the ridge; tension 0 is Catmull-Rom exactly.
+/// The coefficients are worked out once per segment, and each step is three
+/// fused multiply-adds per axis
+#[derive(Clone, Copy)]
+struct Span {
+    a: [f32; 2],
+    b: [f32; 2],
+    c: [f32; 2],
+    d: [f32; 2],
+}
+
+impl Span {
+    fn new(p: [[f32; 2]; 4], tension: [f32; 2]) -> Self {
+        let (k1, k2) = (0.5 * (1.0 - tension[0]), 0.5 * (1.0 - tension[1]));
+        let mut s = Self { a: [0.0; 2], b: [0.0; 2], c: [0.0; 2], d: [0.0; 2] };
+        for i in 0..2 {
+            let m1 = k1 * (p[2][i] - p[0][i]);
+            let m2 = k2 * (p[3][i] - p[1][i]);
+            let chord = p[2][i] - p[1][i];
+            s.a[i] = fma(-2.0, chord, m1 + m2);
+            s.b[i] = fma(3.0, chord, -fma(2.0, m1, m2));
+            s.c[i] = m1;
+            s.d[i] = p[1][i];
+        }
+        s
     }
-    out
+
+    fn at(&self, t: f32) -> [f32; 2] {
+        [0, 1].map(|i| fma(fma(fma(self.a[i], t, self.b[i]), t, self.c[i]), t, self.d[i]))
+    }
+}
+
+/// `a` to `b` in degrees by `t`, the short way round
+fn lerp_degrees(a: f32, b: f32, t: f32) -> f32 {
+    fma((b - a + 180.0).rem_euclid(360.0) - 180.0, t, a)
 }
 
 /// Dense polyline along the spline, with the per-point scale carried through
@@ -68,24 +97,23 @@ fn densify(controls: &[Control], per_segment: usize) -> Vec<([f32; 2], f32, Opti
     let n = controls.len();
     let mut out = Vec::with_capacity((n - 1) * per_segment + 1);
     for i in 0..n - 1 {
-        let p0 = controls[i.saturating_sub(1)].to_ndc();
-        let p1 = controls[i].to_ndc();
-        let p2 = controls[i + 1].to_ndc();
-        let p3 = controls[(i + 2).min(n - 1)].to_ndc();
-        let (s1, s2) = (controls[i].scale, controls[i + 1].scale);
-        let (a1, a2) = (controls[i].angle, controls[i + 1].angle);
+        let (c1, c2) = (controls[i], controls[i + 1]);
+        let span = Span::new(
+            [controls[i.saturating_sub(1)].to_ndc(), c1.to_ndc(), c2.to_ndc(), controls[(i + 2).min(n - 1)].to_ndc()],
+            [c1.tension, c2.tension],
+        );
         for step in 0..per_segment {
             let t = step as f32 / per_segment as f32;
             // An override on either end wins over the tangent for this whole
             // segment, blending toward the other end. A segment with neither
             // carries None and is left to the path
-            let angle = match (a1, a2) {
+            let angle = match (c1.angle, c2.angle) {
                 (None, None) => None,
                 (Some(a), None) => Some(a),
                 (None, Some(b)) => Some(b),
-                (Some(a), Some(b)) => Some(lerp(a, b, t)),
+                (Some(a), Some(b)) => Some(lerp_degrees(a, b, t)),
             };
-            out.push((catmull_rom(p0, p1, p2, p3, t), lerp(s1, s2, t), angle));
+            out.push((span.at(t), lerp(c1.scale, c2.scale, t), angle));
         }
     }
     let last = controls[n - 1];
@@ -210,19 +238,23 @@ impl PathSpec {
     /// A path as written, with the curve's own values as its defaults
     ///
     /// `[x, y]` or `[x, y, scale]` plus an optional angle; a short entry is a
-    /// config typo, and skipping it beats rendering a bar at the origin
+    /// config typo, and skipping it beats rendering a bar at the origin.
+    /// `tension` pairs with `points` by index
     #[must_use]
     pub fn from_config(path: &PathConfig, curve: &CurveConfig, mask: u16, palette: u16) -> Self {
+        let tension = path.tension.as_deref().unwrap_or_default();
         Self {
             controls: path
                 .points
                 .iter()
-                .filter(|p| p.len() >= 2)
-                .map(|p| Control {
+                .enumerate()
+                .filter(|(_, p)| p.len() >= 2)
+                .map(|(i, p)| Control {
                     x: p[0],
                     y: p[1],
                     scale: p.get(2).copied().unwrap_or(1.0).max(0.0),
                     angle: p.get(3).copied(),
+                    tension: tension.get(i).copied().filter(|t| t.is_finite()).unwrap_or(0.0).clamp(-1.0, 1.0),
                 })
                 .collect(),
             bars: path.bars,
@@ -754,7 +786,7 @@ mod tests {
 
     fn line(n: usize) -> Vec<Control> {
         (0..n)
-            .map(|i| Control { x: i as f32 / (n - 1) as f32, y: 0.5, scale: 1.0, angle: None })
+            .map(|i| Control { x: i as f32 / (n - 1) as f32, y: 0.5, scale: 1.0, angle: None, tension: 0.0 })
             .collect()
     }
 
@@ -784,10 +816,10 @@ mod tests {
     #[test]
     fn normals_are_unit_length_on_a_slope() {
         let controls = vec![
-            Control { x: 0.0, y: 0.9, scale: 1.0, angle: None },
-            Control { x: 0.35, y: 0.3, scale: 1.0, angle: None },
-            Control { x: 0.7, y: 0.6, scale: 1.0, angle: None },
-            Control { x: 1.0, y: 0.35, scale: 1.0, angle: None },
+            Control { x: 0.0, y: 0.9, scale: 1.0, angle: None, tension: 0.0 },
+            Control { x: 0.35, y: 0.3, scale: 1.0, angle: None, tension: 0.0 },
+            Control { x: 0.7, y: 0.6, scale: 1.0, angle: None, tension: 0.0 },
+            Control { x: 1.0, y: 0.35, scale: 1.0, angle: None, tension: 0.0 },
         ];
         for (s, _) in resample(&controls, 32, false, false, 1.0) {
             let len = (s.normal[0].powi(2) + s.normal[1].powi(2)).sqrt();
@@ -811,8 +843,8 @@ mod tests {
     #[test]
     fn scale_interpolates_between_control_points() {
         let controls = vec![
-            Control { x: 0.0, y: 0.5, scale: 1.0, angle: None },
-            Control { x: 1.0, y: 0.5, scale: 0.2, angle: None },
+            Control { x: 0.0, y: 0.5, scale: 1.0, angle: None, tension: 0.0 },
+            Control { x: 1.0, y: 0.5, scale: 0.2, angle: None, tension: 0.0 },
         ];
         let s = resample(&controls, 10, false, false, 1.0);
         assert!(s[0].1 > s[9].1, "scale should fall along the path");
@@ -837,8 +869,8 @@ mod tests {
     #[test]
     fn angle_override_beats_the_tangent() {
         let controls = vec![
-            Control { x: 0.0, y: 0.9, scale: 1.0, angle: Some(90.0) },
-            Control { x: 1.0, y: 0.2, scale: 1.0, angle: Some(90.0) },
+            Control { x: 0.0, y: 0.9, scale: 1.0, angle: Some(90.0), tension: 0.0 },
+            Control { x: 1.0, y: 0.2, scale: 1.0, angle: Some(90.0), tension: 0.0 },
         ];
         for (s, _) in resample(&controls, 8, false, false, 1.0) {
             // 90 degrees clockwise from up is straight right
@@ -847,8 +879,8 @@ mod tests {
         }
         // Without it the same slope leans
         let plain = vec![
-            Control { x: 0.0, y: 0.9, scale: 1.0, angle: None },
-            Control { x: 1.0, y: 0.2, scale: 1.0, angle: None },
+            Control { x: 0.0, y: 0.9, scale: 1.0, angle: None, tension: 0.0 },
+            Control { x: 1.0, y: 0.2, scale: 1.0, angle: None, tension: 0.0 },
         ];
         assert!(resample(&plain, 8, false, false, 1.0).iter().all(|(s, _)| s.normal[0] < 0.95));
     }
@@ -935,8 +967,8 @@ mod tests {
 
     fn seg(x0: f32, x1: f32, y: f32) -> Box<[Control]> {
         vec![
-            Control { x: x0, y, scale: 1.0, angle: None },
-            Control { x: x1, y, scale: 1.0, angle: None },
+            Control { x: x0, y, scale: 1.0, angle: None, tension: 0.0 },
+            Control { x: x1, y, scale: 1.0, angle: None, tension: 0.0 },
         ]
         .into()
     }
@@ -991,9 +1023,9 @@ mod tests {
         let ridge = Occluder { points: seg(0.1, 0.9, 0.5), closed: false };
         let rock = Occluder {
             points: vec![
-                Control { x: 0.2, y: 0.2, scale: 1.0, angle: None },
-                Control { x: 0.4, y: 0.2, scale: 1.0, angle: None },
-                Control { x: 0.3, y: 0.4, scale: 1.0, angle: None },
+                Control { x: 0.2, y: 0.2, scale: 1.0, angle: None, tension: 0.0 },
+                Control { x: 0.4, y: 0.2, scale: 1.0, angle: None, tension: 0.0 },
+                Control { x: 0.3, y: 0.4, scale: 1.0, angle: None, tension: 0.0 },
             ]
             .into(),
             closed: true,
@@ -1096,8 +1128,8 @@ mod tests {
         let dy_norm = 0.5; // 0.75 -> 0.25
         let dx_norm = dy_norm * 9.0 / 16.0;
         let controls = vec![
-            Control { x: 0.5 - dx_norm / 2.0, y: 0.75, scale: 1.0, angle: None },
-            Control { x: 0.5 + dx_norm / 2.0, y: 0.25, scale: 1.0, angle: None },
+            Control { x: 0.5 - dx_norm / 2.0, y: 0.75, scale: 1.0, angle: None, tension: 0.0 },
+            Control { x: 0.5 + dx_norm / 2.0, y: 0.25, scale: 1.0, angle: None, tension: 0.0 },
         ];
         let aspect = 16.0 / 9.0;
         let (s, _) = resample(&controls, 3, false, false, aspect)[1];
@@ -1122,16 +1154,16 @@ mod tests {
     #[test]
     fn flip_applies_to_angle_overrides_too() {
         let controls = vec![
-            Control { x: 0.0, y: 0.5, scale: 1.0, angle: Some(0.0) },
-            Control { x: 1.0, y: 0.5, scale: 1.0, angle: Some(0.0) },
+            Control { x: 0.0, y: 0.5, scale: 1.0, angle: Some(0.0), tension: 0.0 },
+            Control { x: 1.0, y: 0.5, scale: 1.0, angle: Some(0.0), tension: 0.0 },
         ];
         for (s, _) in resample(&controls, 6, true, false, 1.0) {
             assert!((s.normal[1] + 1.0).abs() < 1e-3, "override ignored flip: {:?}", s.normal);
         }
         // And upright flips as well
         let plain = vec![
-            Control { x: 0.0, y: 0.4, scale: 1.0, angle: None },
-            Control { x: 1.0, y: 0.7, scale: 1.0, angle: None },
+            Control { x: 0.0, y: 0.4, scale: 1.0, angle: None, tension: 0.0 },
+            Control { x: 1.0, y: 0.7, scale: 1.0, angle: None, tension: 0.0 },
         ];
         for (s, _) in resample(&plain, 6, true, true, 1.0) {
             assert_eq!(s.normal, [0.0, -1.0]);
@@ -1142,9 +1174,85 @@ mod tests {
     #[test]
     fn degenerate_input_yields_usable_samples() {
         assert_eq!(resample(&[], 4, false, false, 1.0).len(), 4);
-        let one = vec![Control { x: 0.5, y: 0.5, scale: 1.0, angle: None }];
+        let one = vec![Control { x: 0.5, y: 0.5, scale: 1.0, angle: None, tension: 0.0 }];
         let s = resample(&one, 3, false, false, 1.0);
         assert_eq!(s.len(), 3);
         assert_eq!(s[0].0.normal, [0.0, 1.0]);
+    }
+
+    /// Tension 0 has to be plain Catmull-Rom, or a saved path with no tension
+    /// moves off its ridge
+    #[test]
+    fn zero_tension_is_catmull_rom() {
+        let p = [[0.1, -0.4], [0.3, 0.2], [0.7, -0.1], [0.9, 0.6]];
+        let span = Span::new(p, [0.0, 0.0]);
+        for k in 0..=8 {
+            let t = k as f32 / 8.0;
+            for i in 0..2 {
+                let cr = 0.5
+                    * (2.0 * p[1][i]
+                        + (p[2][i] - p[0][i]) * t
+                        + (2.0 * p[0][i] - 5.0 * p[1][i] + 4.0 * p[2][i] - p[3][i]) * t * t
+                        + (3.0 * p[1][i] - p[0][i] - 3.0 * p[2][i] + p[3][i]) * t * t * t);
+                assert!((span.at(t)[i] - cr).abs() < 1e-5, "t {t}: {} against {cr}", span.at(t)[i]);
+            }
+        }
+    }
+
+    /// Tension 1 stops the tangent at a point, so two corners are joined by
+    /// their straight chord, where tension 0 bows off it
+    #[test]
+    fn corners_join_by_straight_lines() {
+        let off_chord = |controls: &[Control]| {
+            densify(controls, 16).iter().any(|(p, _, _)| {
+                controls.windows(2).all(|w| {
+                    let (a, b) = (w[0].to_ndc(), w[1].to_ndc());
+                    ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])).abs() > 1e-4
+                })
+            })
+        };
+        let corner = |x, y| Control { tension: 1.0, ..Control::at(x, y) };
+        assert!(!off_chord(&[corner(0.1, 0.8), corner(0.4, 0.2), corner(0.9, 0.5)]));
+        assert!(off_chord(&[Control::at(0.1, 0.8), Control::at(0.4, 0.2), Control::at(0.9, 0.5)]));
+    }
+
+    /// Points run in the order drawn, so a path can turn back on itself: out
+    /// along the top, back along the bottom, the first bars on the way out.
+    /// Coming back reverses the tangent, so those bars face the other side
+    #[test]
+    fn a_path_can_double_back() {
+        let controls = [Control::at(0.1, 0.3), Control::at(0.9, 0.3), Control::at(0.9, 0.7), Control::at(0.1, 0.7)];
+        let s = resample(&controls, 30, false, false, 1.0);
+        let (first, last) = (s[0].0, s[29].0);
+        assert!((first.pos[1] - 0.4).abs() < 0.05 && first.normal[1] > 0.9, "first bar {first:?}");
+        assert!((last.pos[1] + 0.4).abs() < 0.05 && last.normal[1] < -0.9, "last bar {last:?}");
+        assert!(s[0].0.pos[0] < s[5].0.pos[0], "out to the right");
+        assert!(s[29].0.pos[0] < s[24].0.pos[0], "back to the left");
+    }
+
+    /// 170 and -170 degrees are twenty apart. Blending through zero would turn
+    /// the bars between them upside down
+    #[test]
+    fn angles_blend_the_short_way() {
+        let tilt = |x, a| Control { angle: Some(a), ..Control::at(x, 0.5) };
+        for (s, _) in resample(&[tilt(0.0, 170.0), tilt(1.0, -170.0)], 9, false, false, 1.0) {
+            assert!(s.normal[1] < -0.98, "bar turned up: {:?}", s.normal);
+        }
+        assert!((lerp_degrees(350.0, 10.0, 0.5) - 360.0).abs() < 1e-4);
+        assert!((lerp_degrees(10.0, 60.0, 0.5) - 35.0).abs() < 1e-4);
+    }
+
+    /// tension pairs with points by index: a short entry is skipped without
+    /// shifting the rest, a missing value is an even turn, a wild one clamped
+    #[test]
+    fn tension_pairs_with_points_by_index() {
+        let path = PathConfig {
+            points: vec![vec![0.0, 0.5], vec![0.2], vec![0.5, 0.5], vec![1.0, 0.5]],
+            tension: Some(vec![1.0, 0.7, 5.0]),
+            ..PathConfig::default()
+        };
+        let spec = PathSpec::from_config(&path, &CurveConfig::default(), 0, 0);
+        let t: Vec<f32> = spec.controls.iter().map(|c| c.tension).collect();
+        assert_eq!(t, [1.0, 1.0, 0.0]);
     }
 }

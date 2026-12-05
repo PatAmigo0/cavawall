@@ -228,7 +228,9 @@ impl WallpaperConfig {
 #   curve     bars, height, width, fit, [[curve.occluder]] shapes, and one
 #             [[curve.path]] per stretch. A path's own bars is exactly its
 #             count; the paths without one share curve.bars by length. A path
-#             names what hides it in cut_by and can carry its own colors
+#             names what hides it in cut_by and can carry its own colors.
+#             Its points run in the order drawn, the first bar at the first;
+#             tension, one per point, is 0 for a smooth turn and 1 a corner
 #
 # Delete this file to go back to config.toml's defaults for this wallpaper.
 
@@ -397,8 +399,12 @@ pub struct CurveConfig {
     /// which is how a distant stretch of ridge carries shorter, thinner ones
     ///
     /// The single-path shorthand; several disconnected stretches write a
-    /// `[[curves.<key>.path]]` block each
+    /// `[[curves.<key>.path]]` block each. Points run in the order written,
+    /// the first bar at the first point, whichever way the path goes
     pub points: Option<Vec<Vec<f32>>>,
+    /// How the path turns at each point, by index: 0 or absent is the even
+    /// curve, 1 a corner, below 0 a wider swing
+    pub tension: Option<Vec<f32>>,
     /// How far a full-volume bar reaches along the normal, as a fraction of
     /// the output height
     pub height: Option<f32>,
@@ -453,6 +459,8 @@ pub enum FitMode {
 pub struct PathConfig {
     /// As `CurveConfig::points`.
     pub points: Vec<Vec<f32>>,
+    /// As `CurveConfig::tension`
+    pub tension: Option<Vec<f32>>,
     /// Exactly this many bars on this path, instead of a share of
     /// `CurveConfig::bars`. A short foreground ridge can want more bars than a
     /// long distant one
@@ -545,6 +553,7 @@ impl CurveConfig {
             Some(paths) if !paths.is_empty() => Cow::Borrowed(paths),
             _ => Cow::Owned(vec![PathConfig {
                 points: self.points.clone().unwrap_or_default(),
+                tension: self.tension.clone(),
                 bars: None,
                 colors: None,
                 height: self.height,

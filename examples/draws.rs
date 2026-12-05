@@ -9,10 +9,9 @@ fn ctrl(pts: &[Vec<f32>]) -> Box<[curve::Control]> {
     pts.iter()
         .filter(|p| p.len() >= 2)
         .map(|p| curve::Control {
-            x: p[0],
-            y: p[1],
             scale: p.get(2).copied().unwrap_or(1.0).max(0.0),
             angle: p.get(3).copied(),
+            ..curve::Control::at(p[0], p[1])
         })
         .collect()
 }

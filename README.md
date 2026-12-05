@@ -275,7 +275,7 @@ per-wallpaper settings to `wallpapers/<key>.toml` beside it. The annotated
 | `bars.opacity`, `bars.matte` | alpha, and flattening the gradient toward its own mean |
 | `bars.reveal`, `bars.reveal_pulse`, `bars.reveal_dir` | x-ray amount, follow the beat, where picked pictures are kept |
 | `circle.*` | size, hole, alpha ramp, anchor and margins, or `position` |
-| `curve.path`, `curve.occluder` | paths, and the named shapes that hide them (`cut_by`); a path's own `bars` is exact, the rest share `curve.bars` |
+| `curve.path`, `curve.occluder` | paths, and the named shapes that hide them (`cut_by`); a path's own `bars` is exact, the rest share `curve.bars`; `tension` per point turns a corner |
 | `colors.*` | gradient stops, base to tip; a wallpaper's own `colors`, or a curve path's, replaces them there |
 | `disabled` | in a wallpaper's file: no bars, no cava while it is on screen (`cavawall disable`) |
 | `scheme.colors`, `scheme.bars` | follow the live palette, and the shell's bar count |
