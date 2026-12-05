@@ -122,6 +122,10 @@ the frame clock's deadline.
   each would be a wakeup. The socket wakes the loop only while
   `wants_compositor()` holds, which is when no frames are coming or a made
   frame waits on its callback.
+- **An output that shows nothing pauses capture.** Two seconds of frames
+  with the last drawn one's callback still out (the output off, the session
+  locked) stop capture and the analysis (`stall()`); the callback, when it
+  comes, starts them again. Drawing waits on that callback anyway.
 - **The read guard goes first.** After a wait, the prepared read is made or
   dropped before anything else touches the connection. A swap waits for every
   reader, and this one would never come back.

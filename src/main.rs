@@ -105,6 +105,9 @@ fn load_swap_with_damage(display: egl::Display) -> Option<SwapDamageFn> {
     Some(unsafe { std::mem::transmute::<extern "system" fn(), SwapDamageFn>(f) })
 }
 
+/// How long frames go unanswered by the compositor before capture pauses
+const STALL: Duration = Duration::from_secs(2);
+
 /// Frames of continuous silence before parking. Measured, not guessed: with
 /// monstercat=1.5 and noise_reduction=60 a tone cut from full volume decays
 /// below the threshold in 8 frames (0.18s). 23 frames is 0.51s - roughly 3x
@@ -709,6 +712,10 @@ struct AppState {
     compositor_armed: bool,
     /// Capture stopped while nothing can be shown
     audio_paused: bool,
+    /// Frames made in a row while the last drawn one's callback was still
+    /// out, and whether that has paused capture until it comes
+    unanswered: u32,
+    stalled: bool,
     /// Windows from the foreign-toplevel protocol, where Hyprland's IPC is
     /// not there to ask
     toplevels: toplevel::Toplevels,
@@ -993,6 +1000,9 @@ impl AppState {
             if let Err(e) = sent {
                 Self::connection_lost(&e);
             }
+            if self.stalled && !self.frame_pending {
+                self.resume();
+            }
             let want = self.wants_compositor();
             if want != self.compositor_armed {
                 let _ = self.poll.arm(self.conn.backend().poll_fd(), Source::Wayland, want);
@@ -1081,9 +1091,40 @@ impl AppState {
         if let Err(e) = events::sync(queue, self) {
             Self::connection_lost(&e);
         }
+        // The last drawn frame's callback is still out a whole frame later
+        self.unanswered = if self.frame_pending { self.unanswered + 1 } else { 0 };
+        if self.clock.period * self.unanswered > STALL {
+            self.stall();
+            return;
+        }
         self.on_audio_tick();
         // Asleep, the analysis checks back once a second, as cava's does
         self.clock.made(now, self.audio.asleep().then_some(Duration::from_secs(1)));
+    }
+
+    /// The compositor has shown nothing for `STALL`: the output is off or
+    /// locked. Capture and the analysis wait for the callback that is still
+    /// out, which comes once it shows the surface again
+    fn stall(&mut self) {
+        if debug_enabled() {
+            say!("no frame callback for {} frames; capture paused", self.unanswered);
+        }
+        self.audio.set_active(false);
+        self.audio_paused = true;
+        self.stalled = true;
+    }
+
+    fn resume(&mut self) {
+        if debug_enabled() {
+            say!("frame callback back; capture resumed");
+        }
+        self.stalled = false;
+        self.unanswered = 0;
+        if self.audio_paused && self.placed_on.is_some() {
+            self.audio.set_active(true);
+            self.audio_paused = false;
+            self.clock.restart(Instant::now());
+        }
     }
 
     /// One frame of analysis, unless the sleep timer has it asleep

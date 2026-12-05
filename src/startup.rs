@@ -1035,6 +1035,8 @@ pub(crate) fn run() {
         clock: Clock::new(framerate, Instant::now()),
         compositor_armed: false,
         audio_paused: false,
+        unanswered: 0,
+        stalled: false,
         toplevels: toplevel::Toplevels::default(),
         placed_on: None,
         placed_size: None,
