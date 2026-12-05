@@ -201,7 +201,8 @@ impl Scene {
                     gl::R16UI => (T_R16UI, 2, gl::RED_INTEGER, gl::UNSIGNED_SHORT),
                     _ => (T_RGBA8, 4, gl::RGBA, gl::UNSIGNED_BYTE),
                 };
-                let mut data = vec![0u8; (w * h * bytes) as usize];
+                // In usize: a u32 product wraps at 32768 squared, and GetTexImage takes no length
+                let mut data = vec![0u8; w as usize * h as usize * bytes];
                 gl::PixelStorei(gl::PACK_ALIGNMENT, 1);
                 gl::GetTexImage(gl::TEXTURE_2D, 0, layout, kind, data.as_mut_ptr().cast());
                 gl::PixelStorei(gl::PACK_ALIGNMENT, 4);
@@ -314,7 +315,8 @@ impl Link {
             let at = image.len();
             image.extend_from_slice(data);
             image.resize(aligned(image.len()), 0);
-            [at as u32, data.len() as u32]
+            // Past 4 GB the offsets cannot say where: checked once the image is whole
+            [u32::try_from(at).unwrap_or(u32::MAX), u32::try_from(data.len()).unwrap_or(u32::MAX)]
         };
         let monitor = put(scene.monitor.as_bytes());
         let vertex = put(scene.vertex.as_bytes());
@@ -345,6 +347,9 @@ impl Link {
         let textures_at = put(&records)[0];
         let bars = scene.bars as usize;
         let heights = put(&vec![0u8; bars * 2 * SLOTS as usize])[0];
+        if u32::try_from(image.len()).is_err() {
+            return Err(io::Error::other("the scene is past the 4 GB the protocol's offsets reach"));
+        }
 
         let mut setup = vec![MSG_SETUP];
         let region = scene.region.map(i32::cast_unsigned);
@@ -456,6 +461,9 @@ fn send(socket: i32, data: &[u8], fds: &[i32]) -> io::Result<()> {
         msg.msg_iovlen = 1;
         if !fds.is_empty() {
             let len = std::mem::size_of_val(fds) as u32;
+            if libc::CMSG_SPACE(len) as usize > std::mem::size_of_val(&control) {
+                return Err(io::Error::other("more descriptors than one message carries"));
+            }
             msg.msg_control = control.as_mut_ptr().cast();
             msg.msg_controllen = libc::CMSG_SPACE(len) as usize;
             let c = libc::CMSG_FIRSTHDR(&raw const msg);
