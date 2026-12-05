@@ -287,3 +287,5 @@ and a `grim` of the result.
 `check-tune.mjs` parses the whole page script and runs its `curves and edges`
 section, which holds no page state for this reason, on drawn pictures with
 known answers. A curve change goes into both `curve.rs` and that section.
+**The page is compiled into `cavawall-tune`** (`include_str!`): rebuild it
+after editing `tune.html`, or a headless run tests the old page.
