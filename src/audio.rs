@@ -94,9 +94,9 @@ impl Audio {
         }
     }
 
-    /// Take what the source has ready, without blocking, and say how long
-    /// it lasts
-    pub fn dispatch(&mut self) -> std::time::Duration {
+    /// Take what the source has ready, without blocking. True when it
+    /// brought sound
+    pub fn dispatch(&mut self) -> bool {
         let before = self.queue.borrow().arrived;
         match &mut self.source {
             Source::PipeWire(c) => {
@@ -124,8 +124,7 @@ impl Audio {
                 }
             }
         }
-        let frames = self.queue.borrow().arrived - before;
-        std::time::Duration::from_secs_f64(frames as f64 / f64::from(capture::RATE))
+        self.queue.borrow().arrived != before
     }
 
     /// The next frame into `out`, from the audio taken since the last, as

@@ -158,60 +158,44 @@ pub fn flush<D>(queue: &EventQueue<D>) -> Result<(), String> {
     }
 }
 
-/// When frames are made. When a whole number of the sound server's buffers
-/// comes within a tenth of the frame period, frames lock to them: one frame
-/// per that many buffers, made as the last arrives, so frames are evenly
-/// spaced and each holds the same amount of new sound. Otherwise frames keep
-/// the period on a timer, and a buffer that lands just before one is due
-/// carries it
+/// When frames are made: exactly the configured rate, each due a period
+/// after the last was due. A buffer that lands within `RIDE` of a due frame
+/// makes it on arrival, sharing the wakeup and holding the newest sound; the
+/// rest come on the timer
 #[derive(Clone, Copy, Debug)]
 pub struct Clock {
     pub period: Duration,
     /// When the next frame is due
     due: Instant,
-    /// The newest buffer's length, and the frames' spacing when they lock
-    buffer: Duration,
-    step: Option<Duration>,
 }
+
+/// How early, as a share of the period, a buffer may bring its frame
+const RIDE: u32 = 4;
 
 impl Clock {
     pub fn new(framerate: u32, now: Instant) -> Self {
         let period = Duration::from_secs_f64(1.0 / f64::from(framerate.max(1)));
-        Self { period, due: now + period, buffer: Duration::ZERO, step: None }
-    }
-
-    /// A buffer of `len` came in
-    pub fn heard(&mut self, len: Duration) {
-        if len == self.buffer || len.is_zero() {
-            return;
-        }
-        self.buffer = len;
-        let k = (self.period.as_secs_f64() / len.as_secs_f64()).round().max(1.0);
-        let step = len.mul_f64(k);
-        self.step = (step.abs_diff(self.period) <= self.period / 10).then_some(step);
+        Self { period, due: now + period }
     }
 
     /// A buffer arriving at `now` carries the frame
     pub fn rides(&self, now: Instant) -> bool {
-        let early = if self.step.is_some() { self.buffer / 2 } else { self.period / 10 };
-        now + early >= self.due
+        now + self.period / RIDE >= self.due
     }
 
-    /// With no buffer to ride on, the frame is made at this. Locked, a
-    /// buffer gets one buffer's grace
-    pub fn deadline(&self) -> Instant {
-        if self.step.is_some() { self.due + self.buffer } else { self.due }
+    /// With no buffer to ride on, the frame is made at this
+    pub const fn deadline(&self) -> Instant {
+        self.due
     }
 
     /// A frame was made at `now`; the next is due `every` later when `every`
-    /// is given, else one step or period on. Fallen a whole period behind,
-    /// the timer starts over from `now` rather than catch up
+    /// is given, else a period after this one was due. Fallen a whole period
+    /// behind, the schedule starts over from `now` rather than catch up
     pub fn made(&mut self, now: Instant, every: Option<Duration>) {
-        self.due = match (every, self.step) {
-            (Some(every), _) => now + every,
-            (None, Some(step)) => now + step,
-            (None, None) if self.due + self.period < now => now + self.period,
-            (None, None) => self.due + self.period,
+        self.due = match every {
+            Some(every) => now + every,
+            None if self.due + self.period < now => now + self.period,
+            None => self.due + self.period,
         };
     }
 
@@ -225,8 +209,8 @@ impl Clock {
 mod tests {
     use super::*;
 
-    /// Frames made over `seconds` with buffers of `buffer` every `buffer`,
-    /// or none, and the gaps between them
+    /// Frames made over `seconds` with a buffer every `buffer`, or none,
+    /// and the gaps between them
     fn run(framerate: u32, buffer: Option<Duration>, seconds: u32) -> Vec<Duration> {
         let start = Instant::now();
         let mut clock = Clock::new(framerate, start);
@@ -240,9 +224,7 @@ mod tests {
                 break;
             }
             if next_buffer == Some(now) {
-                let b = buffer.unwrap();
-                clock.heard(b);
-                next_buffer = Some(now + b);
+                next_buffer = Some(now + buffer.unwrap());
                 if !clock.rides(now) {
                     continue;
                 }
@@ -257,31 +239,27 @@ mod tests {
         gaps.len() as f64 / gaps.iter().sum::<Duration>().as_secs_f64()
     }
 
-    /// 45 fps on 1024-frame buffers at 48 kHz: one frame per buffer, every
-    /// gap the same
+    /// 45 fps on 1024-frame buffers at 48 kHz, 46.9 a second: still 45,
+    /// and no gap off the period by more than the ride
     #[test]
-    fn frames_lock_to_buffers_near_the_period() {
-        let buffer = Duration::from_nanos(21_333_333);
-        let gaps = run(45, Some(buffer), 10);
-        assert!(gaps[1..].iter().all(|g| *g == buffer), "{:?}", &gaps[..8]);
-        let half = buffer / 2;
-        let gaps = run(45, Some(half), 10);
-        assert!(gaps[2..].iter().all(|g| *g == half * 2), "two half buffers a frame: {:?}", &gaps[..8]);
+    fn the_configured_rate_holds_on_any_buffers() {
+        for (fps, buffer) in [(45, Some(Duration::from_nanos(21_333_333))), (45, Some(Duration::from_nanos(10_666_667))), (60, Some(Duration::from_nanos(21_333_333))), (30, None)] {
+            let gaps = run(fps, buffer, 20);
+            let period = Duration::from_secs_f64(1.0 / f64::from(fps));
+            assert!((rate(&gaps) - f64::from(fps)).abs() < 0.05, "{fps} fps: {}", rate(&gaps));
+            assert!(gaps[1..].iter().all(|g| g.abs_diff(period) <= period / RIDE), "{fps} fps: a gap off by more than the ride");
+        }
     }
 
-    /// 60 fps on the same buffers: no whole number of them fits, so the
-    /// timer keeps 60
+    /// Buffers that land near due frames carry them, so most need no timer
     #[test]
-    fn far_from_the_period_the_timer_keeps_it() {
-        let gaps = run(60, Some(Duration::from_nanos(21_333_333)), 10);
-        assert!((rate(&gaps) - 60.0).abs() < 0.2, "{}", rate(&gaps));
-    }
-
-    /// No sound at all: frames come on the timer, a period apart on average
-    #[test]
-    fn without_audio_frames_keep_the_period() {
-        let gaps = run(60, None, 10);
-        assert!((rate(&gaps) - 60.0).abs() < 0.01, "{}", rate(&gaps));
+    fn buffers_near_a_due_frame_carry_it() {
+        let start = Instant::now();
+        let mut clock = Clock::new(45, start);
+        assert!(!clock.rides(start + clock.period / 2), "too early");
+        assert!(clock.rides(start + clock.period * 7 / 8), "within the ride");
+        clock.made(start + clock.period, None);
+        assert!(!clock.rides(start + clock.period + clock.period / 2));
     }
 
     /// After a long stall the next frame is a period away, not a burst of

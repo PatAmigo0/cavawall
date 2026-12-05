@@ -2,10 +2,7 @@
 # All colors here can be either just "#FFFFFF" or { hex: "#FFFFFF", alpha:1.0 }
 # If alpha is not specified, it is considered 1.0.
 [general]
-# Frames per second. When a whole number of the sound server's buffers lasts
-# within a tenth of a frame, frames follow the buffers, so they come evenly
-# spaced and each holds the same amount of sound: 45 runs at 46.9 on the
-# usual 1024-frame buffers at 48 kHz
+# Frames per second, exactly
 framerate = 60
 # "bars" (default), "circle" or "curve". Startup-only, like the bar count and
 # for the same reasons: each is a separate GL program with its own uniforms,

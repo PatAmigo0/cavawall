@@ -108,15 +108,13 @@ pipe), the inotify watch, the control socket, Hyprland's sockets, an eventfd
 the signal handler writes, and the Wayland connection. The only timeout is
 the frame clock's deadline.
 
-- **Frames ride on the audio.** `events::Clock` makes a frame when a buffer
-  arrives near its due time. When a whole number of buffers spans the frame
-  period to within a tenth, frames lock to them and come evenly spaced, each
-  holding the same amount of sound; 45 fps on 1024-frame buffers runs at
-  46.9. Otherwise a timer keeps the period. Each frame takes what
-  `cava::Engine::take` says of the queue, as cava's main loop does. Asleep
-  (`general.sleep_timer`) it checks once a second, and capture runs only
-  until `LISTEN` frames are in, since the first buffer after a resume can be
-  stale silence.
+- **Frames keep the configured rate exactly.** `events::Clock` schedules
+  each a period after the last was due. A buffer landing within a quarter
+  period of a due frame makes it on that wakeup; the rest come on the timer.
+  Each frame takes what `cava::Engine::take` says of the queue, as cava's
+  main loop does. Asleep (`general.sleep_timer`) it checks once a second,
+  and capture runs only until `LISTEN` frames are in, since the first buffer
+  after a resume can be stale silence.
 - **The compositor's events are read with each frame** (`events::sync`), not
   as they arrive. A commit draws several replies within a millisecond, and
   each would be a wakeup. The socket wakes the loop only while

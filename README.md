@@ -125,9 +125,9 @@ is built to cost nothing when it can:
   are a pass each way rather than a loop over every pair of bars, and
   silence skips the FFTs. A bar lands within 1/2000 of its height of
   cava's.
-- **One wakeup per frame.** Frames lock to the sound server's buffers, and
-  the compositor's replies are read with the next frame instead of as they
-  arrive: 48 wakeups a second while drawing 47 frames.
+- **Few wakeups per frame.** A frame due when an audio buffer lands is made
+  on that wakeup, and the compositor's replies are read with the next frame
+  instead of as they arrive.
 - **Two bytes per bar per frame** reach the GPU, copied into a persistently
   mapped buffer. A frame identical to the last is not drawn.
 - **Styles you do not use are not compiled in.** Each is a shader variant, so
@@ -282,7 +282,7 @@ per-wallpaper settings to `wallpapers/<key>.toml` beside it. The annotated
 | key | meaning |
 |---|---|
 | `general.mode` | `bars`, `circle` or `curve` |
-| `general.framerate` | frames per second; frames follow the sound server's buffers when a whole number of them lasts within a tenth of a frame |
+| `general.framerate` | frames per second |
 | `general.preferred_output` | monitor name; omit to prefer an external monitor over the laptop panel |
 | `general.gl_driver` | `nvidia` or `mesa`: load only that EGL driver; on NVIDIA this skips Mesa and its LLVM, a quarter of cavawall's memory |
 | `general.on_fullscreen` | `move` off a monitor a fullscreen window covers, `pause`, or `ignore` (default); Hyprland, or any compositor with foreign-toplevel |

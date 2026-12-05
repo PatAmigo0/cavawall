@@ -1149,12 +1149,7 @@ impl AppState {
     /// The audio source has work. True when the sound just taken carries a
     /// frame
     fn on_audio_input(&mut self, now: Instant) -> bool {
-        let heard = self.audio.dispatch();
-        if heard.is_zero() {
-            return false;
-        }
-        self.clock.heard(heard);
-        !self.audio_paused && !self.audio.asleep() && self.clock.rides(now)
+        self.audio.dispatch() && !self.audio_paused && !self.audio.asleep() && self.clock.rides(now)
     }
 
     /// A new frame is in `cava_buffer`; `loud` says whether it is over the
