@@ -1,10 +1,6 @@
 extern crate khronos_egl as egl;
 
 use gl::types::{GLsizei, GLsizeiptr};
-use smithay_client_toolkit::reexports::calloop::{
-    generic::Generic, EventLoop, Interest, Mode as CalloopMode, PostAction,
-};
-use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::ProvidesRegistryState;
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
@@ -140,11 +136,6 @@ fn cava_bar_counts(bars: u32, stereo: bool) -> (u32, u32) {
     (drawn, drawn + u32::from(stereo && drawn % 2 == 1))
 }
 
-/// Where the running cava's stderr goes, beside the log
-fn cava_err_path() -> std::path::PathBuf {
-    cavawall::log::dir().join("cava.err")
-}
-
 /// Connector-name prefixes that mean "the machine's own panel". Everything
 /// else - HDMI, DP, DVI, a dock - counts as external and is preferred
 ///
@@ -177,28 +168,27 @@ extern "C" fn on_terminate(_sig: libc::c_int) {
     }
 }
 use std::ffi::{CStr, CString};
-use std::io::Write;
 use std::process::exit;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::{env, fs, ptr};
 use std::{
-    process::{Command, Stdio},
     thread::sleep,
     time::{Duration, Instant},
 };
 
 mod dormant;
+mod events;
 mod hypr;
+mod audio;
 mod capture;
 mod render;
-mod native;
-mod spectrum;
 mod startup;
 mod toplevel;
 mod wayland;
 
+use events::{Clock, Poll, Source};
 use render::{bar_band, damage_rects, moved_visibly, pixel_step, reveal_map, surface_map, BarPlacement, DamageMap, DamageShape};
 
 use cavawall::{app_config, control, curve, fatal, say};
@@ -209,7 +199,6 @@ use std::collections::HashSet;
 use cavawall::scheme;
 pub mod cli_help;
 use cli_help::dispatch;
-use std::collections::HashMap;
 
 const VERTEX_SHADER_SRC: &str = include_str!("shaders/vertex_shader.glsl");
 
@@ -455,17 +444,11 @@ enum Pin<'a> {
 ///
 /// SIGKILL rather than SIGTERM: cava owns no surface, no files and no cleanup
 /// worth waiting on, and it has to be gone before the exec
-fn reap_cava(pid: u32) {
-    // 0 is the native backend's: no child, and kill(0) would signal our
-    // whole process group
-    if pid != 0 {
-        // SAFETY: a plain signal to our own child
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-    }
-    // Reaps that child and any zombie an earlier re-exec left behind, since
-    // those are still ours for the same reason. Terminates on ECHILD
+/// Reap whatever children have exited: exec keeps them ours, so a zombie
+/// would outlive the image that started it
+fn reap_children() {
     // SAFETY: waitpid with a null status pointer only reaps
-    while unsafe { libc::waitpid(-1, ptr::null_mut(), 0) } > 0 {}
+    while unsafe { libc::waitpid(-1, ptr::null_mut(), libc::WNOHANG) } > 0 {}
 }
 
 /// Become this program again: same pid, same argv, the environment carried
@@ -531,6 +514,14 @@ fn close_on_exec() {
     }
 }
 
+/// What the loop watches that `AppState` does not own
+struct Sources {
+    control: Option<std::os::unix::net::UnixListener>,
+    hypr: Option<std::os::unix::net::UnixStream>,
+    /// Open for as long as they are watched; their owners read them
+    held: Vec<OwnedFd>,
+}
+
 struct AppState {
     registry_state: RegistryState,
     output_state: OutputState,
@@ -539,17 +530,6 @@ struct AppState {
     layer_shell: LayerShell,
     layer_surface: LayerSurface,
     surface: WlSurface,
-    /// cava's stdout, non-blocking. The pipe belongs to its event source for
-    /// the life of the process; this is only ever read, in `on_cava`
-    cava_fd: std::os::fd::RawFd,
-    /// Frames land here straight from the pipe, and the newest is copied out.
-    /// A multiple of the frame size, so a full read ends on a frame boundary
-    cava_scratch: Box<[u8]>,
-    /// Bytes of a frame already read, when a read ended mid-frame
-    cava_partial: usize,
-    /// Bytes per frame from cava, which can be one bar more than is drawn:
-    /// see `cava_bars` at startup
-    cava_frame: usize,
     /// A frame has arrived since the last draw
     fresh: bool,
     wl_egl_surface: WlEglSurface,
@@ -577,10 +557,8 @@ struct AppState {
     follow_colors: bool,
     /// None when neither the palette nor the bar count follows the shell
     watch: Option<scheme::Watch>,
-    /// The cava child, kept so a re-exec can kill and reap it
-    cava_pid: u32,
-    /// The native backend, when it replaces cava; `cava_pid` is then 0
-    native: Option<native::NativeAudio>,
+    /// Capture and cava's analysis, in process
+    audio: audio::Audio,
     /// One raw cava frame, reused. It is also the whole per-frame vertex
     /// payload: everything else about a bar is a uniform or gl_InstanceID
     cava_buffer: Box<[u8]>,
@@ -723,9 +701,14 @@ struct AppState {
     hypr_reply: Vec<u8>,
     hypr_busy: bool,
     hypr_again: bool,
-    loop_handle: smithay_client_toolkit::reexports::calloop::LoopHandle<'static, Self>,
-    /// cava suspended with SIGSTOP while nothing can be shown
-    cava_stopped: bool,
+    hypr_query: Option<std::os::unix::net::UnixStream>,
+    /// Every descriptor the loop sleeps on, and when the next frame is due
+    poll: Poll,
+    clock: Clock,
+    /// The compositor's socket may wake the loop: see `wants_compositor`
+    compositor_armed: bool,
+    /// Capture stopped while nothing can be shown
+    audio_paused: bool,
     /// Windows from the foreign-toplevel protocol, where Hyprland's IPC is
     /// not there to ask
     toplevels: toplevel::Toplevels,
@@ -756,21 +739,17 @@ impl AppState {
     /// compositor is left with a clean surface rather than our last set of
     /// bars. Without this a hard kill leaves that frame visible on the
     /// background until something else forces a repaint
-    fn clear_and_exit(&mut self, why: &str) -> ! {
+    fn clear_and_exit(&self, why: &str) -> ! {
         self.clear_and_exit_with(why, 0)
     }
 
     /// `code` 1 has systemd's Restart=on-failure start us again
-    fn clear_and_exit_with(&mut self, why: &str, code: i32) -> ! {
+    fn clear_and_exit_with(&self, why: &str, code: i32) -> ! {
         say!("stopping: {why}");
         cavawall::log::exited(why);
         cavawall::notify::send(NotifyEvent::Stop, &format!("stopped: {why}"));
         self.clear_surface();
         control::unbind();
-        if self.cava_pid != 0 {
-            // SAFETY: a plain signal to our own child
-            unsafe { libc::kill(self.cava_pid as libc::pid_t, libc::SIGKILL) };
-        }
         std::process::exit(code);
     }
 
@@ -940,7 +919,7 @@ impl AppState {
     fn reexec_pinned(&mut self, pin: Pin) {
         // On exec our Wayland connection closes exactly as it would on a kill
         self.clear_surface();
-        reap_cava(self.cava_pid);
+        reap_children();
         let err = exec_self(pin, &[]);
         // Only reachable if the exec failed. Carrying on at the old bar count
         // beats dying over a settings change: the surface just cleared gets
@@ -1004,93 +983,118 @@ impl AppState {
         }
     }
 
-    /// Runs after every event-loop dispatch. The loop sleeps with no timeout:
-    /// cava's frames, frame callbacks, the watches, the control socket and
-    /// signals all arrive as events, so an idle instance wakes for nothing
-    ///
-    /// Frames are drawn here or from `on_cava`, never inside Wayland dispatch.
-    /// A swap reads the Wayland socket and queues the next callback, so a draw
-    /// inside dispatch kept it busy for as long as audio played, and no other
-    /// source got a turn
-    pub fn tick(&mut self) {
-        if EXITING.load(Ordering::Relaxed) {
-            self.clear_and_exit("SIGTERM or SIGINT");
+    /// Sleep until something happens, handle it, and again, for good
+    fn run(mut self, mut queue: EventQueue<Self>, mut sources: Sources) -> ! {
+        loop {
+            if EXITING.load(Ordering::Relaxed) {
+                self.clear_and_exit("SIGTERM or SIGINT");
+            }
+            let sent = queue.dispatch_pending(&mut self).map_err(|e| e.to_string()).and_then(|_| events::flush(&queue));
+            if let Err(e) = sent {
+                Self::connection_lost(&e);
+            }
+            let want = self.wants_compositor();
+            if want != self.compositor_armed {
+                let _ = self.poll.arm(self.conn.backend().poll_fd(), Source::Wayland, want);
+                self.compositor_armed = want;
+            }
+            // None: events are queued already, so dispatch them first
+            let guard = match want.then(|| queue.prepare_read()) {
+                Some(None) => continue,
+                Some(guard) => guard,
+                None => None,
+            };
+            let deadline = (!self.audio_paused).then(|| self.clock.deadline());
+            let ready = self.poll.wait(deadline).unwrap_or_else(|e| fatal!("the event loop stopped: {e}"));
+            let now = Instant::now();
+            // Read or let go before anything else touches the connection: a
+            // swap waits for every reader, and this one would never come
+            if ready.has(Source::Wayland) {
+                self.compositor_armed = false;
+                let read = match guard {
+                    Some(guard) => events::read(guard),
+                    None => events::sync(&mut queue, &mut self),
+                };
+                if let Err(e) = read.and_then(|()| queue.dispatch_pending(&mut self).map(drop).map_err(|e| e.to_string())) {
+                    Self::connection_lost(&e);
+                }
+            } else {
+                drop(guard);
+            }
+            if ready.has(Source::Wake) {
+                self.clear_and_exit("SIGTERM or SIGINT");
+            }
+            if ready.has(Source::Control)
+                && let Some(listener) = &sources.control
+            {
+                while let Ok((stream, _)) = listener.accept() {
+                    self.serve_control(&stream);
+                }
+            }
+            if ready.has(Source::Watch) {
+                self.poll_external();
+            }
+            if ready.has(Source::Hypr)
+                && let Some(events) = sources.hypr.as_mut()
+                && !self.on_hypr(events)
+            {
+                self.poll.remove(events.as_fd());
+                sources.hypr = None;
+            }
+            if ready.has(Source::HyprQuery) {
+                self.on_hypr_reply();
+            }
+            let rides = ready.has(Source::Audio) && self.on_audio_input(now);
+            if rides || (!self.audio_paused && now >= self.clock.deadline()) {
+                self.make_frame(now, &mut queue);
+            }
+            self.maybe_draw();
         }
-        self.maybe_draw();
     }
 
-    /// Draw when both halves are in: the compositor wants a frame, and cava
-    /// has produced one. Whichever arrives second triggers it
+    fn connection_lost(e: &str) -> ! {
+        fatal!("the compositor connection failed ({e}); the compositor most likely closed");
+    }
+
+    /// Whether the compositor's events wake the loop rather than wait for
+    /// the next frame to read them: no frames are coming, or one is made
+    /// and waits on a callback
+    const fn wants_compositor(&self) -> bool {
+        self.audio_paused
+            || self.audio.asleep()
+            || self.placed_on.is_none()
+            || (self.fresh && !self.idle && (!self.redraw || self.frame_pending))
+    }
+
+    /// Draw when both halves are in: the compositor wants a frame, and the
+    /// analysis has made one. Whichever arrives second draws it
     fn maybe_draw(&mut self) {
         if self.redraw && self.fresh && !self.frame_pending && !self.idle && self.placed_on.is_some() {
             self.draw();
         }
     }
 
-    /// cava's pipe is readable. Take every whole frame waiting, count silence
-    /// frame by frame, keep only the newest: a backlog after a stall is
-    /// dropped rather than fast-forwarded through
-    ///
-    /// Parking and unparking are both decided here, per frame, against the
-    /// one threshold in `is_silent`
-    pub fn on_cava(&mut self) {
-        let frame = self.cava_frame;
-        let mut got = false;
-        let mut loud = false;
-        loop {
-            let at = self.cava_partial;
-            let room = self.cava_scratch.len() - at;
-            // SAFETY: the fd is the open read end of cava's pipe for the life
-            // of the process, and the range is inside the scratch buffer
-            let n = unsafe {
-                libc::read(self.cava_fd, self.cava_scratch.as_mut_ptr().add(at).cast(), room)
-            };
-            if n == 0 {
-                self.cava_gone();
-            }
-            if n < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break; // EAGAIN: drained
-            }
-            let end = at + n as usize;
-            let whole = end - end % frame;
-            for f in self.cava_scratch[..whole].chunks_exact(frame) {
-                if is_silent(f) {
-                    self.silent_frames = self.silent_frames.saturating_add(1);
-                } else {
-                    self.silent_frames = 0;
-                    loud = true;
-                }
-            }
-            if whole > 0 {
-                let last = whole - frame;
-                self.cava_buffer.copy_from_slice(&self.cava_scratch[last..last + self.cava_buffer.len()]);
-                got = true;
-            }
-            self.cava_scratch.copy_within(whole..end, 0);
-            self.cava_partial = end - whole;
-            // Short means the pipe is empty; no second read to be told so
-            if (n as usize) < room {
-                break;
-            }
+    /// One frame from the audio taken since the last. What the compositor
+    /// sent comes first, so a frame callback that arrived since lets this
+    /// frame be drawn
+    fn make_frame(&mut self, now: Instant, queue: &mut EventQueue<Self>) {
+        if let Err(e) = events::sync(queue, self) {
+            Self::connection_lost(&e);
         }
-        if !got {
-            return;
-        }
-        self.frames_arrived(loud);
+        self.on_audio_tick();
+        // Asleep, the analysis checks back once a second, as cava's does
+        self.clock.made(now, self.audio.asleep().then_some(Duration::from_secs(1)));
     }
 
-    /// The native backend's frame clock: one frame from the audio captured
-    /// since the last tick
-    pub fn on_audio_tick(&mut self) {
-        let Some(native) = self.native.as_mut() else { return };
-        if self.cava_stopped {
+    /// One frame of analysis, unless the sleep timer has it asleep
+    fn on_audio_tick(&mut self) {
+        if self.audio_paused {
             return;
         }
-        if let Err(e) = native.tick(&mut self.cava_buffer) {
-            self.clear_and_exit_with(&e, 1);
+        match self.audio.tick(&mut self.cava_buffer) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => self.clear_and_exit_with(&e, 1),
         }
         let loud = !is_silent(&self.cava_buffer);
         if loud {
@@ -1101,15 +1105,19 @@ impl AppState {
         self.frames_arrived(loud);
     }
 
-    /// PipeWire's loop has work: stream events, and audio for the queue
-    pub fn on_pipewire(&self) {
-        if let Some(native) = &self.native {
-            native.capture.dispatch();
+    /// The audio source has work. True when the sound just taken carries a
+    /// frame
+    fn on_audio_input(&mut self, now: Instant) -> bool {
+        let heard = self.audio.dispatch();
+        if heard.is_zero() {
+            return false;
         }
+        self.clock.heard(heard);
+        !self.audio_paused && !self.audio.asleep() && self.clock.rides(now)
     }
 
-    /// A new frame is in `cava_buffer`, from either backend; `loud` says
-    /// whether any frame since the last call was over the silence threshold
+    /// A new frame is in `cava_buffer`; `loud` says whether it is over the
+    /// silence threshold
     fn frames_arrived(&mut self, loud: bool) {
         self.fresh = true;
         if self.idle {
@@ -1147,28 +1155,6 @@ impl AppState {
     /// Leave the way SIGTERM does. `panic = "abort"` skips all cleanup, so
     /// panicking instead leaves the last frame burnt onto the wallpaper
     ///
-    /// A failure, so systemd starts us again: after a wallpaper change cava
-    /// once died within a second of starting, without a word on stderr, and a
-    /// clean exit left the wallpaper bare until someone noticed
-    fn cava_gone(&mut self) -> ! {
-        let mut status = 0;
-        // EOF can come a moment before cava is a zombie
-        // SAFETY: waitpid on our own child, into a local
-        let how = match unsafe { libc::waitpid(self.cava_pid as libc::pid_t, &raw mut status, 0) } {
-            p if p <= 0 => "with no status".to_owned(),
-            _ if libc::WIFSIGNALED(status) => format!("killed by signal {}", libc::WTERMSIG(status)),
-            _ => format!("with status {}", libc::WEXITSTATUS(status)),
-        };
-        let said = std::fs::read_to_string(cava_err_path()).unwrap_or_default();
-        let said = said.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default();
-        let why = if said.is_empty() {
-            format!("cava exited {how}; check the audio source, or run cava by hand to see why")
-        } else {
-            format!("cava exited {how}: {said}")
-        };
-        self.clear_and_exit_with(&why, 1);
-    }
-
     /// Rank a connected output; lower wins, None means "not eligible at all".
     ///
     /// A pin excludes everything else outright rather than merely preferring
@@ -1307,7 +1293,7 @@ impl AppState {
             .reduce(f32::min)
     }
 
-    /// Nothing can be shown: unmap the surface and suspend cava, so a covered
+    /// Nothing can be shown: unmap the surface and stop capture, so a covered
     /// or outputless instance costs nothing until it can draw again
     fn hide(&mut self) {
         if self.placed_on.take().is_some() {
@@ -1315,14 +1301,9 @@ impl AppState {
             self.surface.commit();
         }
         self.placed_size = None;
-        if !self.cava_stopped {
-            if let Some(native) = self.native.as_mut() {
-                native.set_active(false);
-            } else {
-                // SAFETY: a plain signal to our own child
-                unsafe { libc::kill(self.cava_pid as libc::pid_t, libc::SIGSTOP) };
-            }
-            self.cava_stopped = true;
+        if !self.audio_paused {
+            self.audio.set_active(false);
+            self.audio_paused = true;
         }
     }
 
@@ -1359,33 +1340,35 @@ impl AppState {
     /// Send the coverage query and let the loop collect the reply
     fn ask_hypr(&mut self) {
         let Some(stream) = hypr::query() else { return };
+        if self.poll.add(stream.as_fd(), Source::HyprQuery).is_err() {
+            return;
+        }
         self.hypr_busy = true;
         self.hypr_reply.clear();
-        let inserted = self.loop_handle.insert_source(
-            Generic::new(stream, Interest::READ, CalloopMode::Level),
-            |_, stream, state: &mut Self| {
-                // SAFETY: the stream is only read, and only here
-                let done = hypr::read_reply(unsafe { stream.get_mut() }, &mut state.hypr_reply);
-                if done == Some(false) {
-                    return Ok(PostAction::Continue);
-                }
-                state.hypr_busy = false;
-                // Unreadable is not "nothing covered": keep the last answer
-                if let Some(now) = done.and_then(|_| hypr::parse_covered(&state.hypr_reply))
-                    && now != state.covered
-                {
-                    state.covered = now;
-                    let qh = state.qh.clone();
-                    state.retarget(&qh);
-                }
-                if std::mem::take(&mut state.hypr_again) {
-                    state.ask_hypr();
-                }
-                Ok(PostAction::Remove)
-            },
-        );
-        if inserted.is_err() {
-            self.hypr_busy = false;
+        self.hypr_query = Some(stream);
+    }
+
+    /// The coverage query's reply, or part of it, came in
+    fn on_hypr_reply(&mut self) {
+        let Some(stream) = self.hypr_query.as_mut() else { return };
+        let done = hypr::read_reply(stream, &mut self.hypr_reply);
+        if done == Some(false) {
+            return;
+        }
+        if let Some(stream) = self.hypr_query.take() {
+            self.poll.remove(stream.as_fd());
+        }
+        self.hypr_busy = false;
+        // Unreadable is not "nothing covered": keep the last answer
+        if let Some(now) = done.and_then(|_| hypr::parse_covered(&self.hypr_reply))
+            && now != self.covered
+        {
+            self.covered = now;
+            let qh = self.qh.clone();
+            self.retarget(&qh);
+        }
+        if std::mem::take(&mut self.hypr_again) {
+            self.ask_hypr();
         }
     }
 
@@ -1406,14 +1389,10 @@ impl AppState {
         if debug_enabled() {
             say!("placing on {name} ({}x{})", logical_size.0, logical_size.1);
         }
-        if self.cava_stopped {
-            if let Some(native) = self.native.as_mut() {
-                native.set_active(true);
-            } else {
-                // SAFETY: a plain signal to our own child
-                unsafe { libc::kill(self.cava_pid as libc::pid_t, libc::SIGCONT) };
-            }
-            self.cava_stopped = false;
+        if self.audio_paused {
+            self.audio.set_active(true);
+            self.audio_paused = false;
+            self.clock.restart(Instant::now());
         }
         self.surface = self.compositor.create_surface(qh);
         let fresh = self.layer_shell.create_layer_surface(

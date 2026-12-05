@@ -1,6 +1,7 @@
 # For Claude (or any agent working in this repo)
 
-A Wayland layer-shell visualiser that draws cava over the wallpaper. Long-lived
+A Wayland layer-shell visualiser that draws cava's bars over the wallpaper,
+with cava's analysis ported in (`src/cava.rs`). Long-lived
 background process: it runs for a whole session at the configured framerate, so
 per-frame cost matters and startup cost does not.
 
@@ -44,12 +45,14 @@ TEST_ENV=CAVAWALL_DEBUG=1 TEST_LOG=1 scripts/test-instance.sh my-test.toml sleep
 ```
 
 It gives the instance its own runtime dir - its own lock and control socket,
-so the session's cavawall is never touched - and `scripts/fake-cava` in place
-of cava, so nothing has to play sound and frames are loud and moving on
-demand (`touch $SILENT` makes them silent, to test parking). The command runs
-with `PID`, `CTL` (cavawall aimed at the test socket) and `SILENT` set.
+so the session's cavawall is never touched - and its sound from
+`scripts/fake-audio` through a pipe (`CAVAWALL_PCM`), so nothing has to play
+and the real analysis makes the frames, loud and moving on demand
+(`touch $SILENT` makes them silent, to test parking). `TEST_AUDIO=live` runs
+it on live PipeWire instead. The command runs with `PID`, `CTL`
+(cavawall aimed at the test socket) and `SILENT` set.
 
-The EXIT/INT/TERM trap stops the instance, its cava and the command, and
+The EXIT/INT/TERM trap stops the instance, the fake audio and the command, and
 removes the runtime dir, however the command ends. **This matters because a
 forgotten instance is bars drawn on someone's screen** - it happened, from a
 measurement whose last step failed before its manual stop. Anything else you
@@ -57,7 +60,7 @@ spawn in a test (a tuner, a browser) needs the same treatment: a trap, and a
 check afterwards that nothing is left:
 
 ```bash
-pgrep -af 'release/cavawal[l]|fake-cav[a]|cavawall-tun[e]'   # must be empty
+pgrep -af 'release/cavawal[l]|fake-audi[o]|cavawall-tun[e]'   # must be empty
 ```
 
 Bracket one letter of every `pgrep -f`/`pkill -f` pattern: an unbracketed one
@@ -83,8 +86,7 @@ then beside the binary (`target/release`), then on PATH.
 
 **Stop with SIGTERM or `cavawall stop`, never SIGKILL.** The exit path
 paints one transparent frame and round-trips; a hard kill leaves the last bars
-burnt onto the wallpaper. cava is tied to us with `PR_SET_PDEATHSIG` and is
-killed on every exit path.
+burnt onto the wallpaper.
 
 ## Messages and failures
 
@@ -99,30 +101,58 @@ do about it. `expect` stays only where the invariant is the program's own
 
 ## The loop
 
-Everything is an event source and the loop sleeps with **no timeout**: cava's
-pipe (non-blocking), the inotify watch, the control socket, an eventfd the
-signal handler writes, and the Wayland connection. `tick()` runs after every
-dispatch.
+**One epoll set and one `epoll_wait` per wakeup** (`src/events.rs`). There is
+no event-loop library and no timer descriptor, and nothing is re-armed on the
+way in or out. The sources are the audio (PipeWire's loop fd, or the test
+pipe), the inotify watch, the control socket, Hyprland's sockets, an eventfd
+the signal handler writes, and the Wayland connection. The only timeout is
+the frame clock's deadline.
 
+- **Frames ride on the audio.** `events::Clock` makes a frame when a buffer
+  arrives near its due time. When a whole number of buffers spans the frame
+  period to within a tenth, frames lock to them and come evenly spaced, each
+  holding the same amount of sound; 45 fps on 1024-frame buffers runs at
+  46.9. Otherwise a timer keeps the period. Each frame takes what
+  `cava::Engine::take` says of the queue, as cava's main loop does. Asleep
+  (`general.sleep_timer`) it checks once a second, and capture runs only
+  until `LISTEN` frames are in, since the first buffer after a resume can be
+  stale silence.
+- **The compositor's events are read with each frame** (`events::sync`), not
+  as they arrive. A commit draws several replies within a millisecond, and
+  each would be a wakeup. The socket wakes the loop only while
+  `wants_compositor()` holds, which is when no frames are coming or a made
+  frame waits on its callback.
+- **The read guard goes first.** After a wait, the prepared read is made or
+  dropped before anything else touches the connection. A swap waits for every
+  reader, and this one would never come back.
 - **A frame is drawn when both halves are in**: a frame callback has arrived
-  (`redraw`) and cava has produced a frame since the last draw (`fresh`).
-  Whichever arrives second triggers `draw()`, from `tick()` or `on_cava()`.
+  (`redraw`) and the analysis has made a frame since the last draw (`fresh`).
+  Whichever arrives second calls `draw()`, through `maybe_draw()`.
 - **Never draw inside Wayland dispatch.** A swap reads the Wayland socket and
   queues the next callback, so drawing in the frame handler kept dispatch
   busy for as long as audio played and starved every other source - the
   control socket went unanswered (measured: 4s timeouts). The frame handler
   and configure only set flags.
-- **Parking** is decided per frame in `on_cava()`, against the one threshold
-  in `is_silent()`: after 23 silent frames nothing is drawn or committed, and
-  a loud frame unparks. `general.sleep_timer` makes cava itself sleep in long
-  silences, so a parked instance barely wakes.
+- **Parking** is decided per frame in `frames_arrived()`, against the one
+  threshold in `is_silent()`: after 23 silent frames nothing is drawn or
+  committed, and a loud frame unparks.
 - **One callback in flight.** `frame_pending` guards it; `place_on` resets it,
   since a new surface carries none.
 
 ## Hot path
 
-- **No allocation.** `cava_buffer`, `prev_frame` and `cava_scratch` are
-  `Box<[u8]>` sized once from the bar count.
+- **No allocation.** `cava_buffer` and `prev_frame` are `Box<[u8]>` sized
+  once from the bar count; the analysis and the capture queue allocate only
+  at startup.
+- **The analysis is cava's.** `scripts/cava-reference.c` builds what cava
+  itself makes of a test signal. `frames_match_cavas` holds the `precise`
+  path (f64, the bass FFT on every frame) to it bit for bit, and
+  `single_precision_stays_close_to_cava` holds the default (f32, the bass FFT
+  on decimated input) to 1/2000 of a bar's height. A change to `src/cava.rs`
+  keeps both passing; its cost is `cargo run --release --example cost`.
+- **The swap is most of a frame.** On i915 the submission inside
+  `eglSwapBuffers` costs 150-190 µs of kernel time a frame, against 12-25 µs
+  for the analysis: a frame not drawn is the saving that counts.
 - **Per frame: a 46-byte memcpy into the persistent height ring, one clear,
   one instanced draw, one swap.** The ring is `glBufferStorage` + a coherent
   persistent map (GL 4.4); the base instance picks the slot. A frame that
@@ -153,7 +183,7 @@ dispatch.
   and the mask program gets one too.
 - `exec_self` marks every descriptor close-on-exec first. The GPU driver
   opens a render node without O_CLOEXEC, so each re-exec carried one more.
-- A wallpaper with `disabled = true` runs `dormant::run`: no cava, no EGL,
+- A wallpaper with `disabled = true` runs `dormant::run`: no capture, no EGL,
   only the control socket, the wallpaper watch and a Wayland connection,
   held so it ends with the compositor as the full instance does.
 
@@ -161,10 +191,8 @@ dispatch.
   state and needs a commit after it, which the swap provides.
 - The park path deliberately does **not** commit. Hyprland damages a layer by
   its geometry on any commit, buffer attached or not.
-- The bar count is **startup-only**: it is written into cava's config at exec
-  time and sizes the instance buffers. Changing it re-execs (`reexec()`),
-  which kills and reaps cava first - exec keeps the PID, so it keeps the
-  children.
+- The bar count is **startup-only**: it sizes the analysis and the instance
+  buffers. Changing it re-execs (`reexec()`).
 - The swap interval is set on **every** new EGL surface (`rebind_egl`): it
   belongs to the surface, and a new one is back at 1, which on NVIDIA means
   FIFO - a second commit per frame and a vsync wait inside every swap.
@@ -182,9 +210,14 @@ dispatch.
 ```bash
 cargo clippy --release --all-targets   # must be silent
 cargo test --release
+node scripts/check-tune.mjs            # after touching tune.html
 ```
 
 Tests cover what the GPU cannot: placement maths, damage rects, the occluder
 resolution and triangulation, the QOI decoder, the reveal map. Changes to the
 GL or placement paths still need a real run through `scripts/test-instance.sh`
 and a `grim` of the result.
+
+`check-tune.mjs` parses the whole page script and runs its `curves and edges`
+section, which holds no page state for this reason, on drawn pictures with
+known answers. A curve change goes into both `curve.rs` and that section.

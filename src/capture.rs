@@ -2,9 +2,9 @@
 //! loop, with no thread of its own.
 //!
 //! The stream is connected without RT_PROCESS, so PipeWire calls `process` on
-//! the thread that iterates its main loop - this one, from a calloop source
-//! on the loop's fd. Samples land in a shared queue that the analysis drains
-//! once per frame.
+//! the thread that iterates its main loop - this one, when the event loop
+//! finds the loop's fd readable. Frames land in a shared queue that the
+//! analysis drains once per frame
 
 use pipewire as pw;
 use pw::spa;
@@ -18,26 +18,35 @@ pub const RATE: u32 = 48_000;
 /// Interleaved left, right
 pub const CHANNELS: usize = 2;
 
-/// Samples the analysis has not taken yet, interleaved stereo i16
-#[derive(Default)]
+/// Frames the analysis has not taken yet, left and right
 pub struct Queue {
-    pub samples: Vec<i16>,
+    pub frames: Vec<[i16; 2]>,
+    cap: usize,
     /// Set from the stream's state callback; read and reported by the owner
     pub error: Option<String>,
-    /// Samples dropped because nothing drained the queue
+    /// Frames dropped because nothing drained the queue
     pub dropped: u64,
+    /// Frames ever pushed, so a reader can tell what one dispatch brought
+    pub arrived: u64,
 }
 
 impl Queue {
-    /// Oldest samples go first when the queue is full: a stalled reader must
-    /// not grow it without bound, and stale audio is the part not wanted
-    fn push(&mut self, new: &[i16], cap: usize) {
-        self.samples.extend_from_slice(new);
-        if self.samples.len() > cap {
-            let over = self.samples.len() - cap;
-            self.samples.drain(..over);
-            self.dropped += over as u64;
+    /// Room for `cap` frames, made once
+    pub fn new(cap: usize) -> Self {
+        Self { frames: Vec::with_capacity(cap), cap, error: None, dropped: 0, arrived: 0 }
+    }
+
+    /// Raw s16le stereo in. Frames that would overflow it clear it first, as
+    /// cava's input does: what a stalled reader left is stale anyway
+    pub fn push(&mut self, bytes: &[u8]) {
+        let (frames, _) = bytes.as_chunks::<4>();
+        if self.frames.len() + frames.len() > self.cap {
+            self.dropped += self.frames.len() as u64;
+            self.frames.clear();
         }
+        self.arrived += frames.len() as u64;
+        let room = self.cap - self.frames.len();
+        self.frames.extend(frames.iter().take(room).map(|b| [i16::from_le_bytes([b[0], b[1]]), i16::from_le_bytes([b[2], b[3]])]));
     }
 }
 
@@ -47,7 +56,6 @@ pub struct Capture {
     _core: pw::core::CoreRc,
     stream: pw::stream::StreamRc,
     _listener: pw::stream::StreamListener<()>,
-    pub queue: Rc<RefCell<Queue>>,
 }
 
 /// What to capture, as cava reads its `source` for the PipeWire input: unset
@@ -64,9 +72,8 @@ fn target(source: Option<&str>) -> (bool, Option<&str>) {
 }
 
 impl Capture {
-    /// Connect a capture stream. `queue_cap` bounds the samples kept between
-    /// drains, interleaved
-    pub fn new(source: Option<&str>, latency_frames: u32, queue_cap: usize) -> Result<Self, String> {
+    /// Connect a capture stream that fills `queue`
+    pub fn new(source: Option<&str>, latency_frames: u32, queue: Rc<RefCell<Queue>>) -> Result<Self, String> {
         pw::init();
         let err = |what: &str, e: pw::Error| format!("PipeWire: {what}: {e}");
         let main_loop = pw::main_loop::MainLoopRc::new(None).map_err(|e| err("cannot create a loop", e))?;
@@ -80,9 +87,6 @@ impl Capture {
             *pw::keys::APP_NAME => "cavawall",
             *pw::keys::NODE_NAME => "cavawall",
             *pw::keys::NODE_LATENCY => format!("{latency_frames}/{RATE}"),
-            // As cava does: keep processing while nothing else listens, so a
-            // monitor with no other reader still delivers
-            *pw::keys::NODE_ALWAYS_PROCESS => "true",
         };
         let (sink, name) = target(source);
         if sink {
@@ -94,10 +98,8 @@ impl Capture {
 
         let stream = pw::stream::StreamRc::new(core.clone(), "cavawall", props)
             .map_err(|e| err("cannot create the stream", e))?;
-        let queue = Rc::new(RefCell::new(Queue::default()));
-
         let q_process = Rc::clone(&queue);
-        let q_state = Rc::clone(&queue);
+        let q_state = queue;
         let listener = stream
             .add_local_listener_with_user_data(())
             .state_changed(move |_, (), _, new| {
@@ -111,8 +113,7 @@ impl Capture {
                 let (offset, size) = (data.chunk().offset() as usize, data.chunk().size() as usize);
                 let Some(bytes) = data.data() else { return };
                 let Some(bytes) = bytes.get(offset..offset + size) else { return };
-                let samples: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
-                q_process.borrow_mut().push(&samples, queue_cap);
+                q_process.borrow_mut().push(bytes);
             })
             .register()
             .map_err(|e| err("cannot listen to the stream", e))?;
@@ -143,7 +144,7 @@ impl Capture {
             )
             .map_err(|e| err("cannot connect the stream", e))?;
 
-        Ok(Self { main_loop, _context: context, _core: core, stream, _listener: listener, queue })
+        Ok(Self { main_loop, _context: context, _core: core, stream, _listener: listener })
     }
 
     /// A duplicate of the loop's fd, for the event loop to watch: readable
@@ -184,12 +185,14 @@ mod tests {
     }
 
     #[test]
-    fn a_full_queue_drops_the_oldest() {
-        let mut q = Queue::default();
-        q.push(&[1, 2, 3, 4], 6);
-        q.push(&[5, 6, 7, 8], 6);
-        assert_eq!(q.samples, [3, 4, 5, 6, 7, 8]);
-        assert_eq!(q.dropped, 2);
+    fn a_queue_that_would_overflow_starts_over() {
+        let mut q = Queue::new(3);
+        q.push(&[1, 0, 2, 0, 3, 0, 4, 0]);
+        q.push(&[5, 0, 6, 0, 7]);
+        assert_eq!(q.frames, [[1, 2], [3, 4], [5, 6]], "a stray byte is left out");
+        q.push(&[8, 0, 9, 0]);
+        assert_eq!(q.frames, [[8, 9]]);
+        assert_eq!(q.dropped, 3);
     }
 }
 
@@ -201,7 +204,8 @@ mod live {
     #[test]
     #[ignore = "needs a PipeWire session"]
     fn captures_a_second_of_the_default_output() {
-        let cap = Capture::new(None, 512, RATE as usize * CHANNELS).expect("connect");
+        let queue = Rc::new(RefCell::new(Queue::new(RATE as usize)));
+        let cap = Capture::new(None, 512, Rc::clone(&queue)).expect("connect");
         let fd = cap.fd().expect("fd");
         let start = std::time::Instant::now();
         while start.elapsed() < std::time::Duration::from_secs(1) {
@@ -210,9 +214,9 @@ mod live {
             unsafe { libc::poll(&raw mut pfd, 1, 50) };
             cap.dispatch();
         }
-        let q = cap.queue.borrow();
+        let q = queue.borrow();
         assert!(q.error.is_none(), "{:?}", q.error);
-        eprintln!("captured {} samples, dropped {}", q.samples.len(), q.dropped);
-        assert!(q.samples.len() > RATE as usize, "about a second of stereo frames");
+        eprintln!("captured {} frames, dropped {}", q.frames.len(), q.dropped);
+        assert!(q.frames.len() > RATE as usize / 2, "about a second of frames");
     }
 }

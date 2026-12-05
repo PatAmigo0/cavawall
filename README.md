@@ -1,6 +1,6 @@
 <h1 align="center">cavawall</h1>
 
-<p align="center">A Wayland audio visualiser that draws <a href="https://github.com/karlstav/cava">cava</a> onto your wallpaper, behind your windows.</p>
+<p align="center">A Wayland audio visualiser that draws <a href="https://github.com/karlstav/cava">cava</a>'s bars onto your wallpaper, behind your windows.</p>
 
 <p align="center">
   <img src="media/hero.gif" width="100%" alt="Bars standing along a mountain ridge, hidden behind the peak">
@@ -67,10 +67,15 @@ applies everything to the running visualiser in place.
 
 - **Shape**: drag the row, the circle or a curve's points on the image; bar
   count, height, placement, anchors
+- **Curves**: a click adds a point after the last one, before the first while
+  that one is selected, or into the line where it lands, so a path can turn
+  back on itself. The selected point's handles set how sharply the path
+  turns there, down to a corner. **Snap to edge** pulls a rough line onto the
+  picture's edge, and the **magnetic** tool traces one between clicks
 - **Look**: rounded tips, blocks, mirror, colours along the row, opacity and
   matte; the x-ray with its picture and filters; the palette, stop by stop,
   for every wallpaper or only this one
-- **Cava**: input source, sensitivity, frame rate, smoothing; which monitor
+- **Audio**: input source, sensitivity, frame rate, smoothing; which monitor
   and what a fullscreen window does; where the wallpaper and palette come
   from; notifications
 - A **layers card** for a curve's paths and occluders, with a grid of which
@@ -92,7 +97,7 @@ of your own - so each wallpaper gets its own figure whatever sets it.
 ### Copabilities
 
 - **Steps aside for fullscreen windows** (`on_fullscreen`): moves to a free
-  monitor, or unmaps and suspends cava until one is free. Hyprland through its
+  monitor, or unmaps and stops capture until one is free. Hyprland through its
   IPC; Sway, river, niri, labwc and Wayfire through foreign-toplevel. Off by
   default, and off costs nothing
 - **Notifications** for errors and crashes - optionally starts and stops -
@@ -101,7 +106,7 @@ of your own - so each wallpaper gets its own figure whatever sets it.
   and `cavawall log last-exit` why it last stopped, a crash included. Every
   failure a user can meet says what to do about it
 
-### Perfomance
+### Performance
 
 cavawall is a **super performant** audio visualiser. It runs all day, so it
 is built to cost nothing when it can:
@@ -109,24 +114,36 @@ is built to cost nothing when it can:
 - **One draw call per frame**, whatever the figure: a curve with several paths
   and occluders included. Occluders are rasterised once, when the surface is
   placed, into a bitmask the bars test.
-- **Two bytes per bar per frame** reach the GPU: cava's own output, copied into
-  a persistently mapped buffer. A frame identical to the last is not drawn.
+- **cava's analysis runs inside it**, ported: no cava process, no pipe, no
+  `write` per bar. A frame of 46 mono bars takes 12 µs on a performance core
+  of an Intel Core Ultra 5 125U and 25 µs on an efficiency core, under a
+  third of cava's own arithmetic. The bass FFT reads the input filtered and
+  kept at an eighth of the rate, the FFTs run in f32, the input is a ring
+  rather than an array shifted every frame, monstercat and waves are a pass
+  each way rather than a loop over every pair of bars, and silence skips the
+  FFTs. A bar lands within 1/2000 of its height of cava's.
+- **One wakeup per frame.** Frames lock to the sound server's buffers, and
+  the compositor's replies are read with the next frame instead of as they
+  arrive: 48 wakeups a second while drawing 47 frames.
+- **Two bytes per bar per frame** reach the GPU, copied into a persistently
+  mapped buffer. A frame identical to the last is not drawn.
 - **Styles you do not use are not compiled in.** Each is a shader variant, so
   plain bars run plain shaders.
 - **Silence parks it.** After half a second of silence nothing is drawn or
-  committed; with `sleep_timer` cava stops analysing too.
+  committed; with `sleep_timer` the analysis stops too, and capture only
+  listens for a moment once a second.
 - **Off is off.** On a wallpaper with cavawall turned off there is no surface,
-  no cava and no GL context, only a process waiting for the next wallpaper.
+  no capture and no GL context, only a process waiting for the next wallpaper.
 - **The shader compiler is not kept.** A start that had to compile its
   shaders hands over to a fresh process that loads them from the driver's
   cache, so the compiler's memory is never held for the session.
-- **Event-driven**, one thread, no polling: cava's pipe, the control socket,
+- **Event-driven**, one thread, no polling: the audio stream, the control socket,
   config changes and Wayland all wake the same loop.
   
 ## Installation
 
 Needs a Wayland compositor with `wlr-layer-shell` (Hyprland, Sway, river,
-niri), OpenGL 4.3, and [cava](https://github.com/karlstav/cava) on `PATH`.
+niri), OpenGL 4.3, and PipeWire.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/PatAmigo0/cavawall/main/install.sh | bash
@@ -262,13 +279,13 @@ per-wallpaper settings to `wallpapers/<key>.toml` beside it. The annotated
 | key | meaning |
 |---|---|
 | `general.mode` | `bars`, `circle` or `curve` |
-| `general.framerate` | frames per second |
+| `general.framerate` | frames per second; frames follow the sound server's buffers when a whole number of them lasts within a tenth of a frame |
 | `general.preferred_output` | monitor name; omit to prefer an external monitor over the laptop panel |
 | `general.gl_driver` | `nvidia` or `mesa`: load only that EGL driver; on NVIDIA this skips Mesa and its LLVM, a quarter of cavawall's memory |
 | `general.on_fullscreen` | `move` off a monitor a fullscreen window covers, `pause`, or `ignore` (default); Hyprland, or any compositor with foreign-toplevel |
 | `general.channels`, `general.mono_option` | `mono` for one sweep across every bar; stereo mirrors the halves |
-| `general.audio_source` | cava's input; omit for its default |
-| `general.sleep_timer` | seconds of silence before cava sleeps; waking takes ~0.45s |
+| `general.audio_source` | what to capture: `<sink>.monitor` or a source; omit for the default output |
+| `general.sleep_timer` | seconds of silence before the analysis sleeps; asleep it listens once a second |
 | `bars.amount`, `bars.gap`, `bars.max_height` | count, gap as a fraction of a bar, height |
 | `bars.left`, `bars.span`, `bars.baseline`, `bars.grow` | place the row anywhere; `grow = "down"` hangs it |
 | `bars.radius`, `bars.blocks`, `bars.mirror`, `bars.gradient` | styles |
@@ -306,6 +323,8 @@ place, keeping the pid.
 ## License
 
 GPL-3.0-or-later ([`LICENSE`](LICENSE)). Upstream was MIT; its notice is kept
-in [`LICENSE.MIT`](LICENSE.MIT), covering the code inherited from it. Releases
+in [`LICENSE.MIT`](LICENSE.MIT), covering the code inherited from it.
+[`src/cava.rs`](src/cava.rs) ports cava's analysis, under cava's MIT notice in
+[`LICENSE.cava`](LICENSE.cava). Releases
 up to and including `61be695` were published under MIT and stay available
 under those terms.

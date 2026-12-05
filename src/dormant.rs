@@ -1,4 +1,4 @@
-//! A wallpaper with cavawall turned off: no surface, no cava and no GL, so
+//! A wallpaper with cavawall turned off: no surface, no capture and no GL, so
 //! nothing to draw, capture or hold in GPU memory. What is left waits on the
 //! wallpaper, the control socket and signals, and runs in full again once a
 //! wallpaper that wants bars is on screen
@@ -84,56 +84,67 @@ impl Dormant {
 
 /// Wait, off, until the wallpaper or an order says otherwise. Never returns
 pub(crate) fn run(config_path: PathBuf, config_dir: PathBuf, key: Option<String>, pinned_output: Option<String>) -> ! {
-    say!("off on this wallpaper ({}); no bars and no cava until another one is on screen", key.as_deref().unwrap_or("unknown"));
+    say!("off on this wallpaper ({}); no bars and no capture until another one is on screen", key.as_deref().unwrap_or("unknown"));
     // Held only so this ends with the compositor, as the full instance does
     let conn = Connection::connect_to_env()
         .unwrap_or_else(|e| fatal!("cannot reach a Wayland compositor ({e}); is WAYLAND_DISPLAY set?"));
-    let queue = conn.new_event_queue::<Dormant>();
-    let mut event_loop: EventLoop<Dormant> =
-        EventLoop::try_new().unwrap_or_else(|e| fatal!("cannot start the event loop: {e}"));
-    let handle = event_loop.handle();
+    let mut queue = conn.new_event_queue::<Dormant>();
+    let mut poll = Poll::new().unwrap_or_else(|e| fatal!("cannot start the event loop: {e}"));
     let mut state = Dormant { config_path, config_dir, key, watch: scheme::Watch::new(false, false, true), pinned_output };
-    match control::bind() {
-        Ok(listener) => {
-            let _ = handle.insert_source(Generic::new(listener, Interest::READ, CalloopMode::Level), |_, listener, state| {
-                while let Ok((stream, _)) = listener.accept() {
-                    state.serve_control(&stream);
-                }
-                Ok(PostAction::Continue)
-            });
+    let listener = match control::bind() {
+        Ok(listener) => poll.add(listener.as_fd(), Source::Control).is_ok().then_some(listener),
+        Err(e) => {
+            say!("no control socket: {e}");
+            None
         }
-        Err(e) => say!("no control socket: {e}"),
-    }
-    if let Some(fd) = state.watch.as_ref().and_then(scheme::Watch::event_fd) {
-        let _ = handle.insert_source(Generic::new(fd, Interest::READ, CalloopMode::Level), |_, _, state| {
-            if state.watch.as_mut().map(scheme::Watch::take).is_some_and(|c| c.wallpaper) {
-                state.recheck();
-            }
-            Ok(PostAction::Continue)
-        });
+    };
+    let watch = state.watch.as_ref().and_then(scheme::Watch::event_fd);
+    if let Some(fd) = &watch {
+        let _ = poll.add(fd.as_fd(), Source::Watch);
     }
     // SAFETY: eventfd returns a fresh descriptor or -1, checked below
     let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-    if wake >= 0 {
+    let _wake = (wake >= 0).then(|| {
         WAKE.store(wake, Ordering::Relaxed);
         // SAFETY: just created, and owned by nothing else
-        let wake = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(wake) };
-        let _ = handle.insert_source(Generic::new(wake, Interest::READ, CalloopMode::Level), |_, _, _| {
-            Dormant::stop("SIGTERM or SIGINT")
-        });
-    }
-    if let Err(e) = WaylandSource::new(conn, queue).insert(handle) {
+        let wake = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(wake) };
+        let _ = poll.add(wake.as_fd(), Source::Wake);
+        wake
+    });
+    if let Err(e) = poll.add(conn.backend().poll_fd(), Source::Wayland) {
         fatal!("cannot watch the compositor connection: {e}");
     }
     // SAFETY: malloc_trim only walks glibc's own free lists
     unsafe { libc::malloc_trim(0) };
-    let ticked = event_loop.run(None, &mut state, |_| {
+    let lost = |e: String| -> ! { fatal!("the compositor connection failed ({e}); the compositor most likely closed") };
+    loop {
         if EXITING.load(Ordering::Relaxed) {
             Dormant::stop("SIGTERM or SIGINT");
         }
-    });
-    if let Err(e) = ticked {
-        fatal!("the event loop stopped: {e}; the compositor connection most likely closed");
+        if let Err(e) = queue.dispatch_pending(&mut state).map_err(|e| e.to_string()).and_then(|_| events::flush(&queue)) {
+            lost(e);
+        }
+        let Some(guard) = queue.prepare_read() else { continue };
+        let ready = poll.wait(None).unwrap_or_else(|e| fatal!("the event loop stopped: {e}"));
+        if ready.has(Source::Wayland) {
+            if let Err(e) = events::read(guard) {
+                lost(e);
+            }
+        } else {
+            drop(guard);
+        }
+        if ready.has(Source::Wake) {
+            Dormant::stop("SIGTERM or SIGINT");
+        }
+        if ready.has(Source::Control)
+            && let Some(listener) = &listener
+        {
+            while let Ok((stream, _)) = listener.accept() {
+                state.serve_control(&stream);
+            }
+        }
+        if ready.has(Source::Watch) && state.watch.as_mut().map(scheme::Watch::take).is_some_and(|c| c.wallpaper) {
+            state.recheck();
+        }
     }
-    exit(0)
 }

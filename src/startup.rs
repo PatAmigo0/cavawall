@@ -343,48 +343,17 @@ pub(crate) fn run() {
         say!("bar count {bar_count} from {bars_from} is outside what cava's {out} output allows, using {drawn}");
     }
     let bar_count = drawn;
-    let backend = config.general.audio_backend.unwrap_or_default();
-    // The native backend draws an odd stereo count as it is: only cava needs
-    // the extra bar
-    let cava_bars = if backend == AudioBackend::Native { bar_count } else { cava_bars };
-    let (cava_pid, cava_stdout, native) = match backend {
-        AudioBackend::Cava => {
-            let (pid, stdout) = spawn_cava(&config, framerate, cava_bars);
-            (pid, Some(stdout), None)
-        }
-        AudioBackend::Native => {
-            let layout = crate::native::layout(config.general.channels.as_deref(), config.general.mono_option.as_deref());
-            let native = crate::native::NativeAudio::new(
-                config.native.as_ref(),
-                config.general.audio_source.as_deref(),
-                bar_count as usize,
-                layout,
-            )
-            .unwrap_or_else(|e| fatal!("{e}"));
-            (0, None, Some(native))
-        }
-    };
-    // Non-blocking, and read only when the event loop says it is readable:
-    // nothing ever waits on cava, so no frame, signal or order waits either
-    let cava_fd = cava_stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd);
-    if cava_fd >= 0 {
-        // SAFETY: plain fcntl on a descriptor this process owns
-        unsafe {
-            let flags = libc::fcntl(cava_fd, libc::F_GETFL);
-            libc::fcntl(cava_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-    }
+    // An odd stereo count asks cava's layout for one bar more, which is
+    // worked out and dropped
+    let audio = crate::audio::Audio::new(crate::audio::settings(&config, framerate, cava_bars), config.general.audio_source.as_deref())
+        .unwrap_or_else(|e| fatal!("{e}"));
     // The one failure a person meets by running this outside a Wayland
-    // session: a message, not a panic. cava dies with us on exit
+    // session: a message, not a panic
     let conn = Connection::connect_to_env()
         .unwrap_or_else(|e| fatal!("cannot reach a Wayland compositor ({e}); is WAYLAND_DISPLAY set?"));
     let (globals, mut event_queue, compositor, layer_shell) = bind_shell(&conn);
     let qh = event_queue.handle();
-    let mut event_loop: EventLoop<AppState> =
-        EventLoop::try_new().expect("Failed to initialize the event loop!");
-    let loop_handle = event_loop.handle();
-    // WaylandSource is inserted further down, AFTER the output list has been
-    // settled with an explicit roundtrip - see the note there
+    let poll = Poll::new().unwrap_or_else(|e| fatal!("cannot start the event loop: {e}"));
     let surface = compositor.create_surface(&qh);
     let layer_surface = layer_shell.create_layer_surface(
         &qh,
@@ -959,7 +928,6 @@ pub(crate) fn run() {
     }
     if compiler_kept > COMPILER_KEPT && !warm {
         say!("the GPU driver kept {} MB after compiling the shaders; starting again from its shader cache", compiler_kept >> 20);
-        reap_cava(cava_pid);
         fatal!("cannot start again: {}", exec_self(Pin::Keep, &[("CAVAWALL_WARM", "1")]));
     }
 
@@ -970,9 +938,7 @@ pub(crate) fn run() {
     let hypr_events = (on_fullscreen != FullscreenPolicy::Ignore).then(hypr::events).flatten();
     let covered = hypr_events.as_ref().and_then(|_| hypr::covered()).unwrap_or_default();
 
-    let pipewire_fd = native
-        .as_ref()
-        .map(|n: &crate::native::NativeAudio| n.capture.fd().unwrap_or_else(|e| fatal!("PipeWire: cannot watch its loop ({e})")));
+    let audio_fd = audio.fd().unwrap_or_else(|e| fatal!("cannot watch the audio source ({e})"));
     let mut simple_window = AppState {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
@@ -981,11 +947,6 @@ pub(crate) fn run() {
         layer_shell,
         layer_surface,
         surface,
-        cava_fd,
-        // Eight frames: a backlog after a stall drains in few reads
-        cava_scratch: vec![0u8; cava_bars as usize * 2 * 8].into_boxed_slice(),
-        cava_frame: cava_bars as usize * 2,
-        cava_partial: 0,
         fresh: false,
         wl_egl_surface,
         egl_surface,
@@ -994,8 +955,7 @@ pub(crate) fn run() {
         egl_display,
         height_vbo,
         bar_count,
-        cava_pid,
-        native,
+        audio,
         gradient_colors_ssbo,
         palettes: palettes.into_boxed_slice(),
         palette_slots: palette_slots.into_boxed_slice(),
@@ -1064,8 +1024,11 @@ pub(crate) fn run() {
         hypr_reply: Vec::new(),
         hypr_busy: false,
         hypr_again: false,
-        loop_handle: loop_handle.clone(),
-        cava_stopped: false,
+        hypr_query: None,
+        poll,
+        clock: Clock::new(framerate, Instant::now()),
+        compositor_armed: false,
+        audio_paused: false,
         toplevels: toplevel::Toplevels::default(),
         placed_on: None,
         placed_size: None,
@@ -1086,63 +1049,22 @@ pub(crate) fn run() {
     simple_window.startup_settled = true;
     simple_window.retarget(&qh);
 
+    let mut sources = Sources { control: None, hypr: None, held: Vec::new() };
+    let watch = |fd: std::os::fd::BorrowedFd<'_>, source| {
+        simple_window.poll.add(fd, source).unwrap_or_else(|e| fatal!("cannot watch a descriptor: {e}"));
+    };
     match control::bind() {
         Ok(listener) => {
-            loop_handle
-                .insert_source(
-                    Generic::new(listener, Interest::READ, CalloopMode::Level),
-                    |_, listener, state: &mut AppState| {
-                        while let Ok((stream, _)) = listener.accept() {
-                            state.serve_control(&stream);
-                        }
-                        Ok(PostAction::Continue)
-                    },
-                )
-                .unwrap();
+            watch(listener.as_fd(), Source::Control);
+            sources.control = Some(listener);
         }
         Err(e) => say!("no control socket: {e}"),
     }
-
-    // Every input is an event source, so the loop sleeps with no timeout and
-    // an idle instance wakes only when something happens
-    if let Some(cava_stdout) = cava_stdout {
-        loop_handle
-            .insert_source(
-                Generic::new(cava_stdout, Interest::READ, CalloopMode::Level),
-                |_, _, state: &mut AppState| {
-                    state.on_cava();
-                    Ok(PostAction::Continue)
-                },
-            )
-            .unwrap();
-    }
-    if let Some(fd) = pipewire_fd {
-        loop_handle
-            .insert_source(Generic::new(fd, Interest::READ, CalloopMode::Level), |_, _, state: &mut AppState| {
-                state.on_pipewire();
-                Ok(PostAction::Continue)
-            })
-            .unwrap();
-        // The native backend's frame clock, at the configured rate; cava
-        // keeps its own
-        let period = std::time::Duration::from_secs_f64(1.0 / f64::from(framerate.max(1)));
-        loop_handle
-            .insert_source(
-                smithay_client_toolkit::reexports::calloop::timer::Timer::from_duration(period),
-                move |_, (), state: &mut AppState| {
-                    state.on_audio_tick();
-                    smithay_client_toolkit::reexports::calloop::timer::TimeoutAction::ToDuration(period)
-                },
-            )
-            .unwrap();
-    }
+    watch(audio_fd.as_fd(), Source::Audio);
+    sources.held.push(audio_fd);
     if let Some(fd) = simple_window.watch.as_ref().and_then(scheme::Watch::event_fd) {
-        loop_handle
-            .insert_source(Generic::new(fd, Interest::READ, CalloopMode::Level), |_, _, state| {
-                state.poll_external();
-                Ok(PostAction::Continue)
-            })
-            .unwrap();
+        watch(fd.as_fd(), Source::Watch);
+        sources.held.push(fd);
     }
     // Elsewhere, the standard protocol: bound only when the policy is on and
     // Hyprland's IPC is not answering it more precisely
@@ -1153,12 +1075,8 @@ pub(crate) fn run() {
         }
     }
     if let Some(events) = hypr_events {
-        loop_handle
-            .insert_source(Generic::new(events, Interest::READ, CalloopMode::Level), |_, events, state: &mut AppState| {
-                // SAFETY: the stream is only read, and only here
-                Ok(if state.on_hypr(unsafe { events.get_mut() }) { PostAction::Continue } else { PostAction::Remove })
-            })
-            .unwrap();
+        watch(events.as_fd(), Source::Hypr);
+        sources.hypr = Some(events);
     }
     // The signal handler writes here, so SIGTERM wakes a loop that is asleep
     // SAFETY: eventfd returns a fresh descriptor or -1, checked below
@@ -1166,111 +1084,20 @@ pub(crate) fn run() {
     if wake >= 0 {
         WAKE.store(wake, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: just created, and owned by nothing else
-        let wake = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(wake) };
-        loop_handle
-            .insert_source(Generic::new(wake, Interest::READ, CalloopMode::Level), |_, _, state| {
-                state.clear_and_exit("SIGTERM or SIGINT")
-            })
-            .unwrap();
+        let wake = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(wake) };
+        watch(wake.as_fd(), Source::Wake);
+        sources.held.push(wake);
     }
-    WaylandSource::new(conn, event_queue)
-        .insert(loop_handle)
-        .unwrap();
+    simple_window
+        .poll
+        .add_once(conn.backend().poll_fd(), Source::Wayland)
+        .unwrap_or_else(|e| fatal!("cannot watch the compositor connection: {e}"));
+    simple_window.compositor_armed = true;
     // Startup is done: config text, shader sources, the curve's dense
     // samples and the driver's setup scratch are freed, and this returns the
     // pages to the kernel instead of keeping them for a run that never
     // allocates again
     // SAFETY: malloc_trim only walks glibc's own free lists
     unsafe { libc::malloc_trim(0) };
-    if let Err(e) = event_loop.run(None, &mut simple_window, AppState::tick) {
-        // A compositor that restarts or crashes ends up here
-        fatal!("the event loop stopped: {e}; the compositor connection most likely closed");
-    }
-}
-
-/// Start cava with its config on stdin; its pid and the pipe it writes frames
-/// to
-fn spawn_cava(config: &Config, framerate: u32, cava_bars: u32) -> (u32, std::process::ChildStdout) {
-    let mut cava_output_config: HashMap<String, String> = HashMap::from([
-        ("method".into(), "raw".into()),
-        ("raw_target".into(), "/dev/stdout".into()),
-        ("bit_format".into(), "16bit".into()),
-    ]);
-    // Only forwarded when set, so leaving it out keeps cava's own default
-    // rather than this program quietly picking one
-    if let Some(ch) = &config.general.channels {
-        cava_output_config.insert("channels".into(), ch.clone());
-    }
-    if let Some(mo) = &config.general.mono_option {
-        cava_output_config.insert("mono_option".into(), mo.clone());
-    }
-    let cava_input_config = config.general.audio_source.as_ref().map(|src| {
-        HashMap::from([
-            ("method".into(), "pulse".into()),
-            ("source".into(), src.clone()),
-        ])
-    });
-    let cava_config = CavaConfig {
-        general: CavaGeneralConfig {
-            framerate,
-            bars: cava_bars,
-            autosens: config.general.autosens,
-            sensitivity: config.general.sensitivity,
-            sleep_timer: config.general.sleep_timer,
-        },
-        smoothing: CavaSmoothingConfig {
-            monstercat: config.smoothing.monstercat,
-            waves: config.smoothing.waves,
-            noise_reduction: config.smoothing.noise_reduction,
-        },
-        output: cava_output_config,
-        input: cava_input_config,
-    };
-    let string_cava_config: String = toml::to_string(&cava_config).unwrap();
-    // CAVAWALL_DEBUG=1 shows what cava is being told. cava is spawned
-    // with its config on stdin, so there is no file to inspect afterwards and
-    // no other way to check a setting actually got through
-    if debug_enabled() {
-        say!("cava config >>>\n{string_cava_config}<<<");
-    }
-    let mut cmd = Command::new("cava");
-    cmd.arg("-p").arg("/dev/stdin");
-    // Dies with us, however we die. Blocked writing into a full pipe, cava
-    // does not act on SIGTERM, and asleep it writes too rarely to learn the
-    // pipe is gone
-    // SAFETY: prctl is async-signal-safe and touches only the child
-    unsafe {
-        std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            Ok(())
-        });
-    }
-    // A file, not a pipe: cava's messages are rare and a pipe nobody reads
-    // could fill and block it. Its reason for exiting ends up in our own
-    // message, which otherwise could only guess at one
-    let cava_err = std::fs::create_dir_all(cavawall::log::dir())
-        .and_then(|()| std::fs::File::create(cava_err_path()))
-        .map_or_else(|_| Stdio::inherit(), Stdio::from);
-    // The `Child` is taken apart rather than kept: exec keeps our PID and so
-    // keeps this child, so what must survive is the raw pid. reexec() kills and
-    // waits before replacing our image, and a cava that dies on its own takes
-    // draw() out through clear_and_exit(), after which init collects it
-    #[allow(clippy::zombie_processes)]
-    let cava_process = cmd
-        .stdout(Stdio::piped())
-        .stdin(Stdio::piped())
-        .stderr(cava_err)
-        .spawn()
-        .unwrap_or_else(|e| fatal!("cannot start cava ({e}); is it installed and on PATH?"));
-    // Captured before the field moves below leave `cava_process` partially moved
-    // and unusable as a whole. Needed so a re-exec can reap this child: see
-    // reexec(), where not having it leaked a zombie per bar-count change
-    let cava_pid = cava_process.id();
-    let mut cava_stdin = cava_process.stdin.expect("stdin was piped");
-    if let Err(e) = cava_stdin.write_all(string_cava_config.as_bytes()) {
-        fatal!("cava exited before reading its config ({e}); run cava by hand to see why");
-    }
-    drop(cava_stdin);
-    let cava_stdout = cava_process.stdout.expect("stdout was piped");
-    (cava_pid, cava_stdout)
+    simple_window.run(event_queue, sources)
 }

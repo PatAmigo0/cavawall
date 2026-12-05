@@ -4,18 +4,21 @@
 #   scripts/test-instance.sh <config.toml> [command...]
 #
 # The instance gets a runtime dir of its own - its own lock, control
-# socket and log - so the real one is never touched, and scripts/fake-cava in place of
-# cava, so nothing has to play sound. The command runs with these set:
+# socket and log - so the real one is never touched, and its sound from
+# scripts/fake-audio through a pipe, so nothing has to play. The command runs
+# with these set:
 #
 #   PID     the test instance
 #   CTL     cavawall aimed at it: $CTL status, $CTL reload
-#   SILENT  touch it to silence the fake cava, rm it to make noise again
+#   SILENT  touch it to silence the fake audio, rm it to make noise again
 #
 # With no command it runs until ctrl-c. The EXIT trap stops the instance and
-# its cava however the command ends - an instance left behind is bars drawn on
+# the fake audio however the command ends - an instance left behind is bars drawn on
 # someone's screen. CAVAWALL_BIN picks the binary (target/release/cavawall);
 # TEST_ENV adds environment, e.g. TEST_ENV=CAVAWALL_DEBUG=1; the log is
-# $RT/log, printed on exit when TEST_LOG=1
+# $RT/log, printed on exit when TEST_LOG=1; TEST_AUDIO=live captures from
+# PipeWire instead of the fake audio; TEST_WRAP runs the instance under a
+# tool, e.g. TEST_WRAP="strace -fc -o /tmp/calls"
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 bin=${CAVAWALL_BIN:-$here/../target/release/cavawall}
@@ -23,7 +26,7 @@ bin=$(realpath "$bin")
 cfg=$(realpath "$1"); shift
 RT=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/cavawall-test.XXXXXX")
 chmod 700 "$RT"
-mkdir "$RT/bin" && ln -s "$here/fake-cava" "$RT/bin/cava"
+mkfifo "$RT/pcm"
 export SILENT=$RT/silent
 export CTL="env XDG_RUNTIME_DIR=$RT $bin"
 display=${WAYLAND_DISPLAY:-wayland-1}
@@ -38,14 +41,23 @@ cleanup() {
     for p in $(pgrep -f "^$bin --config $cfg$"); do kill -TERM "$p" 2>/dev/null; done
     sleep 0.3
     for p in $(pgrep -f "^$bin --config $cfg$"); do kill -KILL "$p" 2>/dev/null; done
-    for p in $(pgrep -f "$RT/bin/cava"); do kill -KILL "$p" 2>/dev/null; done
+    [ -n "${FAKE:-}" ] && kill -TERM "$FAKE" 2>/dev/null
     [ "${TEST_LOG:-0}" = 1 ] && cat "$RT/log"
     rm -rf "$RT"
 }
 trap cleanup EXIT INT TERM
 
-env XDG_RUNTIME_DIR="$RT" CAVAWALL_LOG_DIR="$RT/state" CAVAWALL_HYPR_RUNTIME="${XDG_RUNTIME_DIR:-}" WAYLAND_DISPLAY="$display" PATH="$RT/bin:$PATH" \
-    FAKE_CAVA_SILENT="$SILENT" ${TEST_ENV:-} setsid "$bin" --config "$cfg" >"$RT/log" 2>&1 </dev/null &
+pcm=CAVAWALL_PCM="$RT/pcm"
+if [ "${TEST_AUDIO:-}" = live ]; then
+    # The sound server's sockets are in the session's runtime dir, not this one
+    run=${XDG_RUNTIME_DIR:-/run/user/$UID}
+    pcm="PIPEWIRE_RUNTIME_DIR=$run PULSE_SERVER=unix:$run/pulse/native"
+else
+    FAKE_AUDIO_SILENT="$SILENT" "$here/fake-audio" "$RT/pcm" &
+    FAKE=$!
+fi
+env XDG_RUNTIME_DIR="$RT" CAVAWALL_LOG_DIR="$RT/state" CAVAWALL_HYPR_RUNTIME="${XDG_RUNTIME_DIR:-}" WAYLAND_DISPLAY="$display" \
+    $pcm ${TEST_ENV:-} setsid ${TEST_WRAP:-} "$bin" --config "$cfg" >"$RT/log" 2>&1 </dev/null &
 sleep "${WARMUP:-2}"
 PID=$(pgrep -f "^$bin --config $cfg$" | head -1)
 export PID

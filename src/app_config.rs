@@ -19,47 +19,6 @@ pub struct Config {
     /// stops. Absent means errors and crashes, sent the automatic way
     pub notify: Option<NotifyConfig>,
     pub wallpaper: Option<WallpaperSource>,
-    /// Only read when `general.audio_backend` is `native`; absent means every
-    /// default
-    pub native: Option<NativeConfig>,
-}
-
-/// Where the bars come from. Startup-only: each backend sets up its own
-/// capture, so changing it re-execs
-#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum AudioBackend {
-    /// cava as a child process, configured by `[smoothing]` and the cava keys
-    /// in `[general]`
-    #[default]
-    Cava,
-    /// cavawall's own PipeWire capture and analysis, configured by `[native]`
-    Native,
-}
-
-/// The native backend's analysis. Every key is optional
-#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq)]
-pub struct NativeConfig {
-    /// Lowest and highest frequency the bars cover, Hz
-    pub fmin: Option<f32>,
-    pub fmax: Option<f32>,
-    /// Level in dB below full scale under which the music counts as silent
-    pub gate_db: Option<f32>,
-    /// How many dB below the loudest recent band an empty bar sits
-    pub range_db: Option<f32>,
-    /// Time constant of a rising bar, ms: lower jumps up faster
-    pub rise_ms: Option<f32>,
-    /// How fast a falling bar accelerates, full heights per second squared
-    pub fall: Option<f32>,
-    /// How much of a bar's level spreads into its neighbours, 0 to 1
-    pub flow: Option<f32>,
-    /// Time a band's level is averaged over, ms: higher is calmer
-    pub smooth_ms: Option<f32>,
-    /// Weight levels by how loud they sound rather than their raw power
-    pub a_weighting: Option<bool>,
-    /// Above 1 keeps the quieter bands lower while the loudest still reach
-    /// the top
-    pub curve: Option<f32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -743,27 +702,11 @@ pub struct GeneralConfig {
     pub channels: Option<String>,
     /// With channels = "mono": "average" (default), "left" or "right".
     pub mono_option: Option<String>,
-    /// Forwarded to cava's [input] section as method=pulse, source=<this>.
-    ///
-    /// Left unset, cava's own default ("auto") always monitors whatever the
-    /// current DEFAULT SINK is, via PipeWire's stream.capture.sink=true
-    /// convention - which env vars like PULSE_SOURCE cannot override, since
-    /// cava requests it directly rather than asking for a named source. That
-    /// breaks completely, not just gets quiet, the moment the default sink's
-    /// monitor does not work: confirmed on a Bluetooth A2DP sink, whose
-    /// monitor produced zero bytes over two full seconds of `parec` while
-    /// music played audibly through it. Point this at a source that stays
-    /// constant regardless of the current output device - e.g. a
-    /// processAllOutputs-style pre-mix sink's own monitor - to survive
-    /// output switches (Bluetooth, speakers, headphones) without silently
-    /// going dead
+    /// What to capture: unset is the default output's monitor, a name ending
+    /// in `.monitor` is that sink's monitor, anything else a source by name
     pub audio_source: Option<String>,
-    /// `cava` (default) or `native`
-    pub audio_backend: Option<AudioBackend>,
-    /// Seconds of silence before cava sleeps: it stops analysing and nearly
-    /// stops writing, so this process parks with next to nothing to read.
-    /// The cost is waking - measured 480ms from a tone to the first loud frame
-    /// against 37ms awake - so only silences longer than this pay it
+    /// Seconds of silence before the analysis sleeps and capture only listens
+    /// once a second; 0 never
     pub sleep_timer: Option<u32>,
 }
 
@@ -870,34 +813,6 @@ pub struct HexColorConfig {
     /// the fallback, so the palette in this file is still a complete, valid
     /// gradient on a machine with no scheme source at all
     pub role: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct CavaConfig {
-    pub general: CavaGeneralConfig,
-    pub smoothing: CavaSmoothingConfig,
-    pub output: HashMap<String, String>,
-    // Omitted (not just empty) when unset, so cava keeps its own default
-    // input method rather than this program quietly picking one
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input: Option<HashMap<String, String>>,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct CavaGeneralConfig {
-    pub framerate: u32,
-    pub bars: u32,
-    pub autosens: Option<bool>,
-    pub sensitivity: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sleep_timer: Option<u32>,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct CavaSmoothingConfig {
-    pub monstercat: Option<f32>,
-    pub waves: Option<i32>,
-    pub noise_reduction: Option<f32>,
 }
 
 /// Parse a colour from the config file, where a bad value is a startup error

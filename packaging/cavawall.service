@@ -15,8 +15,8 @@ Restart=on-failure
 RestartSec=2
 # `cavawall kill` means stay down; a crash or panic still comes back
 RestartPreventExitStatus=SIGKILL
-# SIGTERM to cavawall alone: it paints a clear frame and reaps its own cava,
-# and only what outlives the timeout is killed
+# SIGTERM to cavawall alone: it paints a clear frame on the way out, and only
+# what outlives the timeout is killed
 KillMode=mixed
 TimeoutStopSec=5
 

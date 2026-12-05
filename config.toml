@@ -2,6 +2,10 @@
 # All colors here can be either just "#FFFFFF" or { hex: "#FFFFFF", alpha:1.0 }
 # If alpha is not specified, it is considered 1.0.
 [general]
+# Frames per second. When a whole number of the sound server's buffers lasts
+# within a tenth of a frame, frames follow the buffers, so they come evenly
+# spaced and each holds the same amount of sound: 45 runs at 46.9 on the
+# usual 1024-frame buffers at 48 kHz
 framerate = 60
 # "bars" (default), "circle" or "curve". Startup-only, like the bar count and
 # for the same reasons: each is a separate GL program with its own uniforms,
@@ -33,29 +37,23 @@ background_color = { hex = "#000000", alpha = 0.0 }
 # preferred_output = ""
 # While a fullscreen window covers the monitor: "move" to a free one (pausing
 # when none is left), "pause" in place, or "ignore" (the default). Paused means
-# the surface unmapped and cava suspended. Hyprland through its IPC; Sway,
+# the surface unmapped and capture stopped. Hyprland through its IPC; Sway,
 # river, niri, labwc and Wayfire through the foreign-toplevel protocol
 # on_fullscreen = "move"
 # Load only this EGL driver, for the GPU the compositor renders on: "nvidia"
 # or "mesa". Unset, every installed driver is loaded to find the one that
 # fits; on NVIDIA that leaves Mesa and its LLVM in memory, about 7 MB
 # gl_driver = "nvidia"
-# Source cava captures from, forwarded to its [input] section as
-# method=pulse, source=<this>. Left unset, cava monitors whatever the current
-# DEFAULT SINK is - which goes silent the moment that sink's monitor does
-# not work (a Bluetooth A2DP sink, for one). Point it at a source that stays
-# put across output switches.
+# What to capture from PipeWire: "<sink>.monitor" for what a sink plays, or a
+# source by name. Left unset, the default output's monitor - which goes
+# silent the moment that sink's monitor does not work (a Bluetooth A2DP sink,
+# for one). Point it at a source that stays put across output switches.
 # audio_source = ""
-# Seconds of silence before cava sleeps. It then stops analysing and nearly
-# stops writing, so a parked cavawall barely wakes; waking costs ~0.45s
-# (measured) before the first bar moves, so only long silences pay it.
+# Seconds of silence before the analysis sleeps, as cava's does: no frames,
+# and capture only listens for a moment once a second rather than taking every
+# buffer, so a long silence costs next to nothing. The first sound after it
+# waits for that moment.
 # sleep_timer = 5
-# Where the bars come from: "cava" (default) runs cava as a child process,
-# configured by [smoothing] and sensitivity/autosens/sleep_timer above.
-# "native" captures from PipeWire itself and analyses the audio on its own,
-# configured by [native] below; it needs no cava installed. audio_source,
-# channels and mono_option apply to both. Startup-only, like the bar count
-# audio_backend = "native"
 
 [bars]
 amount = 76
@@ -197,18 +195,18 @@ gradient_color_8 = '#f38ba8'
 # #   c1 = { hex = "#ffcc80", alpha = 0.65, role = "yellow" }
 # colors = true
 # # Take the bar count from services.visualiserBars rather than [bars] amount.
-# # The count cannot change in place - it is written into the spawned cava's
-# # config at exec time and baked into the GPU index buffer - so cavawall
+# # The count cannot change in place - it sizes the analysis and is baked
+# # into the GPU index buffer - so cavawall
 # # re-execs itself when it changes. exec keeps the PID, so anything guarding on
 # # "is one running" never sees zero or two instances.
 # bars = true
 
 [smoothing]
-# Smoothing just passes these parameters to cava, so description is also copied(I didn't add support to deprecated options)
+# cava's smoothing, run by cava's own analysis built into cavawall
 
 # Disables or enables the so-called "Monstercat smoothing" with or without "waves". Set to 0 to disable.
 # monstercat = 0
-# At the time of writing this line of code, waves work properly in raw mode(which cavawall relies on) only if you compile cava from github.
+# Waves in place of monstercat; needs monstercat set, as in cava.
 # waves = 0
 
 # Noise reduction, float 0 - 1. default 0.77
@@ -238,33 +236,3 @@ gradient_color_8 = '#f38ba8'
 # source = "swww"                  # caelestia (default) | swww | waypaper | file | command
 # path = "~/.cache/current-wallpaper"   # for file (a file holding the path) or waypaper
 # command = ["my-wallpaper", "--current"]   # for command; run `cavawall refresh` after a change
-
-# Only read when audio_backend = "native". Every key is optional; the values
-# shown are the defaults.
-# [native]
-# # The frequencies the bars cover, Hz, spaced as pitch is heard (the Mel scale)
-# fmin = 30
-# fmax = 16000
-# # How far below the loudest recent band an empty bar sits, dB. The top
-# # follows the music, so a quiet track still fills the bars; a lower range
-# # makes the quiet parts of a track lower
-# range_db = 45
-# # Below this level, dB relative to full scale, the music counts as silence
-# # and the bars fall
-# gate_db = -70
-# # How long a band's level is averaged over, ms: the spectrum of real music
-# # wobbles from one moment to the next, and higher hides more of it
-# smooth_ms = 120
-# # A bar rises toward a louder level with this time constant, ms, and falls
-# # like a dropped weight, speeding up at this many full heights per second
-# # squared: lower rise_ms is snappier, higher fall drops faster
-# rise_ms = 40
-# fall = 18
-# # How much of a bar's level spreads into its neighbours, 0 to 1
-# flow = 0.05
-# # Exponent on a bar's place in the range: higher keeps the quieter bands
-# # lower while the loudest still reach the top. 1 is linear in dB
-# curve = 3
-# # Heights follow how loud a band sounds rather than its raw power, which
-# # the bass dominates
-# a_weighting = true
