@@ -73,12 +73,23 @@ struct Watched {
     _node: pw::node::Node,
 }
 
-/// The graph's playback streams, and which of them run. A sink's monitor
-/// carries nothing while none does
+/// A link watched for its state, listener first for the same reason
+struct WatchedLink {
+    _listener: pw::link::LinkListener,
+    _link: pw::link::Link,
+}
+
+/// What plays in the graph: which playback streams run, and which links
+/// carry data. A sink's monitor carries nothing while neither does
 struct Playback {
     _listener: pw::registry::Listener,
     _watched: Rc<RefCell<HashMap<u32, Watched>>>,
+    _links: Rc<RefCell<HashMap<u32, WatchedLink>>>,
     running: Rc<RefCell<HashSet<u32>>>,
+    /// Every node's media class by id, to tell what a link joins
+    classes: Rc<RefCell<HashMap<u32, String>>>,
+    /// Links carrying data now: the node out of, the node into
+    flowing: Rc<RefCell<HashMap<u32, (u32, u32)>>>,
     _registry: pw::registry::RegistryRc,
 }
 
@@ -87,21 +98,68 @@ fn plays(props: Option<&spa::utils::dict::DictRef>) -> bool {
     props.and_then(|p| p.get(*pw::keys::MEDIA_CLASS)).is_some_and(|class| class.starts_with("Stream/Output/Audio"))
 }
 
+/// A link that sounds in a sink without a playback stream behind it
+fn feeds_a_sink(out: &str, into: &str) -> bool {
+    into.starts_with("Audio/Sink") && !out.starts_with("Stream/Output/Audio")
+}
+
 impl Playback {
     fn new(core: &pw::core::CoreRc) -> Result<Self, pw::Error> {
         let registry = core.get_registry_rc()?;
         let watched: Rc<RefCell<HashMap<u32, Watched>>> = Rc::default();
+        let links: Rc<RefCell<HashMap<u32, WatchedLink>>> = Rc::default();
         let running: Rc<RefCell<HashSet<u32>>> = Rc::default();
+        let classes: Rc<RefCell<HashMap<u32, String>>> = Rc::default();
+        let flowing: Rc<RefCell<HashMap<u32, (u32, u32)>>> = Rc::default();
         let weak = registry.downgrade();
-        let (w_add, r_add) = (Rc::clone(&watched), Rc::clone(&running));
-        let (w_gone, r_gone) = (Rc::clone(&watched), Rc::clone(&running));
+        let (w_add, r_add, c_add, l_add, f_add) =
+            (Rc::clone(&watched), Rc::clone(&running), Rc::clone(&classes), Rc::clone(&links), Rc::clone(&flowing));
+        let (w_gone, r_gone, c_gone, l_gone, f_gone) =
+            (Rc::clone(&watched), Rc::clone(&running), Rc::clone(&classes), Rc::clone(&links), Rc::clone(&flowing));
         let listener = registry
             .add_listener_local()
             .global(move |global| {
-                if global.type_ != pw::types::ObjectType::Node || !plays(global.props) {
+                let Some(registry) = weak.upgrade() else { return };
+                if global.type_ == pw::types::ObjectType::Link {
+                    // Only a link that would sound in a sink is watched: one
+                    // into a monitor reader starts and stops with its reading
+                    let node = |key| global.props.and_then(|p| p.get(key)).and_then(|v| v.parse::<u32>().ok());
+                    let (Some(out), Some(into)) = (node(*pw::keys::LINK_OUTPUT_NODE), node(*pw::keys::LINK_INPUT_NODE)) else { return };
+                    let feeds = {
+                        let classes = c_add.borrow();
+                        let class = |id| classes.get(&id).map_or("", String::as_str);
+                        feeds_a_sink(class(out), class(into))
+                    };
+                    if !feeds {
+                        return;
+                    }
+                    let Ok(link) = registry.bind::<pw::link::Link, _>(global) else { return };
+                    let (id, flowing) = (global.id, Rc::clone(&f_add));
+                    let listener = link
+                        .add_listener_local()
+                        .info(move |info| {
+                            if !info.change_mask().contains(pw::link::LinkChangeMask::STATE) {
+                                return;
+                            }
+                            if info.as_raw().state == pw::sys::pw_link_state_PW_LINK_STATE_ACTIVE {
+                                flowing.borrow_mut().insert(id, (info.output_node_id(), info.input_node_id()));
+                            } else {
+                                flowing.borrow_mut().remove(&id);
+                            }
+                        })
+                        .register();
+                    l_add.borrow_mut().insert(id, WatchedLink { _listener: listener, _link: link });
                     return;
                 }
-                let Some(registry) = weak.upgrade() else { return };
+                if global.type_ != pw::types::ObjectType::Node {
+                    return;
+                }
+                if let Some(class) = global.props.and_then(|p| p.get(*pw::keys::MEDIA_CLASS)) {
+                    c_add.borrow_mut().insert(global.id, class.to_owned());
+                }
+                if !plays(global.props) {
+                    return;
+                }
                 let Ok(node) = registry.bind::<pw::node::Node, _>(global) else { return };
                 let (id, running) = (global.id, Rc::clone(&r_add));
                 let listener = node
@@ -124,13 +182,23 @@ impl Playback {
             .global_remove(move |id| {
                 r_gone.borrow_mut().remove(&id);
                 w_gone.borrow_mut().remove(&id);
+                c_gone.borrow_mut().remove(&id);
+                f_gone.borrow_mut().remove(&id);
+                l_gone.borrow_mut().remove(&id);
             })
             .register();
-        Ok(Self { _listener: listener, _watched: watched, running, _registry: registry })
+        Ok(Self { _listener: listener, _watched: watched, _links: links, running, classes, flowing, _registry: registry })
     }
 
     fn any_running(&self) -> bool {
-        !self.running.borrow().is_empty()
+        if !self.running.borrow().is_empty() {
+            return true;
+        }
+        // Into a sink from what is no playback stream, whose state counts
+        // above: a JACK client, or a source linked straight in
+        let classes = self.classes.borrow();
+        let class = |id| classes.get(&id).map_or("", String::as_str);
+        self.flowing.borrow().values().any(|&(out, into)| feeds_a_sink(class(out), class(into)))
     }
 }
 
@@ -266,6 +334,16 @@ mod tests {
         assert_eq!(target(None), (true, None), "the default output's monitor");
         assert_eq!(target(Some("easyeffects_sink.monitor")), (true, Some("easyeffects_sink")));
         assert_eq!(target(Some("alsa_input.mic")), (false, Some("alsa_input.mic")));
+    }
+
+    /// A sink sounds from a source linked straight in, or a JACK client; a
+    /// playback stream counts by its own state, and a monitor read is no sound
+    #[test]
+    fn links_into_a_sink_from_anything_but_a_stream_count() {
+        assert!(feeds_a_sink("Audio/Source", "Audio/Sink"), "a source linked straight in");
+        assert!(feeds_a_sink("", "Audio/Sink"), "a client with no class, as JACK's can be");
+        assert!(!feeds_a_sink("Stream/Output/Audio", "Audio/Sink"), "a player: its node state counts");
+        assert!(!feeds_a_sink("Audio/Sink", "Stream/Input/Audio"), "a monitor read, as cavawall's own");
     }
 
     #[test]

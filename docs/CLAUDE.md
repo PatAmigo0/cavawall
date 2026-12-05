@@ -116,8 +116,11 @@ the frame clock's deadline.
   Each frame takes what `cava::Engine::take` says of the queue, as cava's
   main loop does. Asleep (`general.sleep_timer`) there is no timer at all:
   capture from a sink's monitor runs only while `capture::Playback` sees a
-  playback stream running, silence is dropped as it arrives, and the first
-  sound makes a frame on the spot.
+  playback stream running or a link into a sink from anything else (a JACK
+  client, a source linked straight in), silence is dropped as it arrives,
+  and the first sound makes a frame on the spot. Only links that could sound
+  in a sink are bound: a monitor reader's link starts and stops with every
+  reading, and each change would be a wakeup.
 - **The compositor's events are read with each frame** (`events::sync`), not
   as they arrive. A commit draws several replies within a millisecond, and
   each would be a wakeup. The socket wakes the loop only while
