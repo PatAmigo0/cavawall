@@ -63,7 +63,8 @@ beat - quiet bars keep their colour, loud ones show the picture.
 
 `cavawall tune` opens an editor in your browser: the current wallpaper, with a
 live preview in the real gradient over the part your monitor shows. Save
-applies everything to the running visualiser in place.
+applies everything to the running visualiser in place. A video wallpaper
+shows as one of its frames, with ffmpeg installed.
 
 - **Shape**: drag the row, the circle or a curve's points on the image; bar
   count, height, placement, anchors

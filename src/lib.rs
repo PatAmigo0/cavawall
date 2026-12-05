@@ -13,6 +13,7 @@ pub mod notify;
 pub mod math;
 pub mod qoi;
 pub mod scheme;
+pub mod video;
 pub mod wallpaper;
 
 /// Where the `cavawall <command>` helpers live: lib/cavawall beside the bin

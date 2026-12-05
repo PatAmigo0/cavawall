@@ -649,7 +649,13 @@ img.onload = () => {
     .catch(e => toast('Could not load settings: ' + e.message, true));
 };
 img.onerror = () => toast('The wallpaper did not load', true);
-img.src = '/wallpaper';
+// Fetched, not set as the source, so a video ffmpeg cannot read says why
+fetch('/wallpaper')
+  .then(async r => {
+    if (!r.ok) { toast(`The wallpaper did not load: ${await r.text()}`, true); $('status').textContent = 'No picture of this wallpaper'; return; }
+    img.src = URL.createObjectURL(await r.blob());
+  })
+  .catch(e => toast('The wallpaper did not load: ' + e.message, true));
 
 function load(W, ctx) {
   S.W = W; S.ctx = ctx;

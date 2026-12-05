@@ -602,27 +602,42 @@ pub const HORIZON_BUCKETS: usize = 2048;
 /// Hand-rolled rather than `DefaultHasher`, whose output std explicitly does
 /// not promise to be stable across releases: a toolchain bump would silently
 /// invalidate every key in the config
+///
+/// Read a block at a time: a video wallpaper runs to tens of megabytes
 #[must_use]
 pub fn content_key(path: &std::path::Path) -> Option<String> {
-    Some(describe(path)?.0)
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut block = vec![0u8; 1 << 16];
+    let mut h = FNV_START;
+    loop {
+        match file.read(&mut block) {
+            Ok(0) => return Some(format!("{h:016x}")),
+            Ok(n) => h = fnv1a_from(h, &block[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
 }
 
-/// A wallpaper's key and its pixel size, from one read of the file
-///
-/// Both answers come out of the same bytes, and the file is a few megabytes:
-/// asking for them separately reads it twice
+/// A wallpaper's key and its pixel size
 #[must_use]
 pub fn describe(path: &std::path::Path) -> Option<(String, Option<(u32, u32)>)> {
-    let bytes = std::fs::read(path).ok()?;
-    Some((format!("{:016x}", fnv1a(&bytes)), size_of_image(&bytes)))
+    Some((content_key(path)?, wallpaper_size(path)))
 }
 
-/// A wallpaper's pixel dimensions, read from the file's header
+/// A wallpaper's pixel size: an image's from its header, anything else's,
+/// a video above all, from ffprobe. None is taken as output-shaped
+#[must_use]
+pub fn wallpaper_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    image_size(path).or_else(|| crate::video::size(path))
+}
+
+/// An image's pixel dimensions, read from the file's header
 ///
 /// Header only: the size is needed to work out how the image is cropped onto
 /// the output, and decoding a 3-megapixel JPEG to learn two integers would be
-/// absurd. PNG, JPEG and WebP cover what wallpaper daemons are fed; anything else
-/// returns None and the caller treats the image as already output-shaped
+/// absurd. PNG, JPEG, WebP and GIF cover what wallpaper daemons are fed
 ///
 /// Reads the first 64 KiB, and the rest only for a JPEG whose metadata
 /// pushes its frame header further in
@@ -650,6 +665,11 @@ pub fn size_of_image(b: &[u8]) -> Option<(u32, u32)> {
         // IHDR is always the first chunk: width and height as big-endian u32
         let n = |at: usize| u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
         return Some((n(16), n(20)));
+    }
+    // GIF: the logical screen, little-endian u16s after the signature
+    if (b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a")) && b.len() >= 10 {
+        let n = |at: usize| u32::from(u16::from_le_bytes([b[at], b[at + 1]]));
+        return Some((n(6), n(8)));
     }
     // WebP: RIFF container, canvas size in the first chunk
     if b.len() >= 30 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
@@ -761,11 +781,13 @@ impl Fit {
     }
 }
 
-/// FNV-1a 64. Split out so a known-answer test can reach it: the prime is 11
-/// hex digits and a twelfth typo'd zero still produces plausible-looking
-/// hashes that simply never match the ones anything else computes
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a 64 carried on from `h`, so a file hashes a block at a time. Split
+/// out so a known-answer test can reach it: the prime is 11 hex digits and a
+/// twelfth typo'd zero still produces plausible-looking hashes that simply
+/// never match the ones anything else computes
+fn fnv1a_from(mut h: u64, bytes: &[u8]) -> u64 {
     for b in bytes {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x100_0000_01b3);
@@ -860,9 +882,26 @@ mod tests {
     /// symptom is that no curve ever matches its wallpaper
     #[test]
     fn fnv1a_matches_the_reference_vectors() {
-        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
-        assert_eq!(fnv1a(b"foobar"), 0x8594_4171_f739_67e8);
+        assert_eq!(fnv1a_from(FNV_START, b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_from(FNV_START, b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a_from(FNV_START, b"foobar"), 0x8594_4171_f739_67e8);
+        assert_eq!(fnv1a_from(fnv1a_from(FNV_START, b"foo"), b"bar"), 0x8594_4171_f739_67e8, "carried on");
+    }
+
+    /// The key read a block at a time is the hash of the whole file, so every
+    /// key already written still matches its wallpaper
+    #[test]
+    fn a_file_key_hashes_the_whole_file_in_blocks() {
+        let path = std::env::temp_dir().join(format!("cavawall-key-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(content_key(&path), Some(format!("{:016x}", fnv1a_from(FNV_START, &bytes))));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_gif_reads_its_size() {
+        assert_eq!(size_of_image(b"GIF89a\x80\x07\x38\x04\xf7\x00\x00"), Some((1920, 1080)));
     }
 
     /// A per-point angle overrides the tangent, and only where it is set

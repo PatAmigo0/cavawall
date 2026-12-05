@@ -167,9 +167,9 @@ fn handle(stream: TcpStream, server: &RwLock<Site>) {
             let body = PAGE.replace("__KEY__", &site.key);
             reply(&mut out, "200 OK", "text/html; charset=utf-8", body.as_bytes());
         }
-        ("GET", "/wallpaper") => match std::fs::read(&site.wallpaper) {
-            Ok(bytes) => reply(&mut out, "200 OK", mime(&site.wallpaper), &bytes),
-            Err(_) => reply(&mut out, "404 Not Found", "text/plain", b"no wallpaper"),
+        ("GET", "/wallpaper") => match picture(&site.wallpaper) {
+            Ok((mime, bytes)) => reply(&mut out, "200 OK", mime, &bytes),
+            Err(e) => reply(&mut out, "415 Unsupported Media Type", "text/plain; charset=utf-8", e.as_bytes()),
         },
         // Whatever this wallpaper already has, so an edit starts from it. A
         // file that will not parse is the page's to say, not to overwrite
@@ -190,9 +190,9 @@ fn handle(stream: TcpStream, server: &RwLock<Site>) {
         }
         // The x-ray picture the user keeps for this wallpaper, if any
         ("GET", "/reveal-source") => match reveal_source(&site.wallpaper) {
-            Some(p) => match std::fs::read(&p) {
-                Ok(bytes) => reply(&mut out, "200 OK", mime(&p), &bytes),
-                Err(_) => reply(&mut out, "404 Not Found", "text/plain", b"unreadable"),
+            Some(p) => match picture(&p) {
+                Ok((mime, bytes)) => reply(&mut out, "200 OK", mime, &bytes),
+                Err(e) => reply(&mut out, "415 Unsupported Media Type", "text/plain; charset=utf-8", e.as_bytes()),
             },
             None => reply(&mut out, "404 Not Found", "text/plain", b"none"),
         },
@@ -364,13 +364,36 @@ fn keep_reveal_source(wallpaper: &Path, bytes: &[u8]) -> Result<PathBuf, String>
     Ok(path)
 }
 
-fn mime(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-        Some("png") => "image/png",
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        Some("avif") => "image/avif",
-        _ => "image/jpeg",
+/// A file as a picture the page can draw: an image as it is, anything else,
+/// a video above all, as one frame through ffmpeg
+fn picture(path: &Path) -> Result<(&'static str, Vec<u8>), String> {
+    let mut head = Vec::with_capacity(16);
+    std::fs::File::open(path)
+        .and_then(|f| f.take(16).read_to_end(&mut head))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    match drawable(&head) {
+        Some(mime) => std::fs::read(path).map(|bytes| (mime, bytes)).map_err(|e| format!("{}: {e}", path.display())),
+        None => cavawall::video::still(path).map(|png| ("image/png", png)),
+    }
+}
+
+/// The image type of these first bytes, when browsers draw it as it is
+fn drawable(head: &[u8]) -> Option<&'static str> {
+    let at = |range: std::ops::Range<usize>, sig: &[u8]| head.get(range).is_some_and(|b| b == sig);
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if head.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if head.starts_with(b"RIFF") && at(8..12, b"WEBP") {
+        Some("image/webp")
+    } else if at(4..8, b"ftyp") && (at(8..12, b"avif") || at(8..12, b"avis")) {
+        Some("image/avif")
+    } else if head.starts_with(b"BM") {
+        Some("image/bmp")
+    } else {
+        None
     }
 }
 
@@ -414,7 +437,7 @@ fn context(site: &Site) -> serde_json::Value {
     serde_json::json!({
         "key": site.key,
         "wallpaper": site.wallpaper.display().to_string(),
-        "image": curve::image_size(&site.wallpaper),
+        "image": curve::wallpaper_size(&site.wallpaper),
         "reveal_source": reveal_source(&site.wallpaper).map(|p| p.display().to_string()),
         "reveal_baked": baked.is_file(),
         "reveal_dir": reveal_dir().display().to_string(),
@@ -575,3 +598,20 @@ fn save(key: &str, json: &[u8]) -> Result<(PathBuf, String), String> {
     Ok((WallpaperConfig::path(&dir, key), applied))
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_are_told_by_their_bytes_and_videos_are_not_pictures() {
+        assert_eq!(drawable(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"), Some("image/png"));
+        assert_eq!(drawable(&[0xff, 0xd8, 0xff, 0xe0, 0, 0x10]), Some("image/jpeg"));
+        assert_eq!(drawable(b"GIF89a\x80\x07"), Some("image/gif"));
+        assert_eq!(drawable(b"RIFF\x24\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(drawable(b"\0\0\0\x1cftypavif\0\0"), Some("image/avif"));
+        assert_eq!(drawable(b"\0\0\0\x20ftypisom\0\0\x02\0"), None, "an mp4");
+        assert_eq!(drawable(&[0x1a, 0x45, 0xdf, 0xa3, 0x9f]), None, "a webm");
+        assert_eq!(drawable(b""), None);
+    }
+}
