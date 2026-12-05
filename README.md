@@ -115,13 +115,16 @@ is built to cost nothing when it can:
   and occluders included. Occluders are rasterised once, when the surface is
   placed, into a bitmask the bars test.
 - **cava's analysis runs inside it**, ported: no cava process, no pipe, no
-  `write` per bar. A frame of 46 mono bars takes 12 µs on a performance core
-  of an Intel Core Ultra 5 125U and 25 µs on an efficiency core, under a
-  third of cava's own arithmetic. The bass FFT reads the input filtered and
-  kept at an eighth of the rate, the FFTs run in f32, the input is a ring
-  rather than an array shifted every frame, monstercat and waves are a pass
-  each way rather than a loop over every pair of bars, and silence skips the
-  FFTs. A bar lands within 1/2000 of its height of cava's.
+  `write` per bar. A frame of 46 mono bars takes 9 µs on a performance core
+  of an Intel Core Ultra 5 125U and 19 µs on an efficiency core, under a
+  quarter of cava's own arithmetic. The bass FFT reads the input filtered and
+  kept at an eighth of the rate. The FFTs run in f32 at half size on packed
+  frames, and each bar unpacks only the bins it sums, so most of the
+  spectrum is never stored. The channels take turns in one set of buffers,
+  the rings are planar, the smoothing has no branches, monstercat and waves
+  are a pass each way rather than a loop over every pair of bars, and
+  silence skips the FFTs. A bar lands within 1/2000 of its height of
+  cava's.
 - **One wakeup per frame.** Frames lock to the sound server's buffers, and
   the compositor's replies are read with the next frame instead of as they
   arrive: 48 wakeups a second while drawing 47 frames.

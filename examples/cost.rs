@@ -1,7 +1,10 @@
 //! What cava's analysis costs here: per frame flat out, then the share of a
 //! core it takes paced at its frame rate, as the visualiser runs it
 //!
-//! Usage: cargo run --release --example cost -- [seconds paced, default 10]
+//! Usage: cargo run --release --example cost -- [seconds paced, default 10] [cold]
+//!
+//! `cold` runs 32 MB through the caches before each timed frame, as the
+//! frames between the visualiser's own leave them
 
 use cavawall::cava::{Engine, Layout, Settings};
 use std::time::{Duration, Instant};
@@ -33,8 +36,18 @@ fn cpu() -> Duration {
     t(u.ru_utime) + t(u.ru_stime)
 }
 
+/// Writes a line of every 64 bytes of `junk`, pushing everything else out
+fn evict(junk: &mut [u8]) {
+    for line in junk.chunks_mut(64) {
+        line[0] = line[0].wrapping_add(1);
+    }
+    std::hint::black_box(&junk);
+}
+
 fn main() {
     let paced = std::env::args().nth(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(10);
+    let cold = std::env::args().any(|a| a == "cold");
+    let mut junk = if cold { vec![0u8; 32 << 20] } else { Vec::new() };
     let cases = [
         (
             "mono 46, monstercat, 45 fps",
@@ -51,12 +64,16 @@ fn main() {
         for k in 0..200 {
             e.frame(chunk(k), &mut frame);
         }
-        let (t, c) = (Instant::now(), cpu());
-        for k in 0..3_000 {
+        let (mut spent, frames) = (Duration::ZERO, if cold { 1_000u32 } else { 3_000 });
+        for k in 0..frames as usize {
+            if cold {
+                evict(&mut junk);
+            }
+            let c = cpu();
             e.frame(chunk(k), &mut frame);
+            spent += cpu().saturating_sub(c);
         }
-        let each = cpu().saturating_sub(c) / 3_000;
-        println!("{name}: {each:.1?} a frame flat out ({:.1?} wall)", t.elapsed() / 3_000);
+        println!("{name}: {:.1?} a frame{}", spent / frames, if cold { " from cold caches" } else { " flat out" });
         if paced == 0 {
             continue;
         }

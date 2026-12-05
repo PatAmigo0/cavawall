@@ -150,10 +150,14 @@ the frame clock's deadline.
   at startup.
 - **The analysis is cava's.** `scripts/cava-reference.c` builds what cava
   itself makes of a test signal. `frames_match_cavas` holds the `precise`
-  path (f64, the bass FFT on every frame) to it bit for bit, and
-  `single_precision_stays_close_to_cava` holds the default (f32, the bass FFT
-  on decimated input) to 1/2000 of a bar's height. A change to `src/cava.rs`
-  keeps both passing; its cost is `cargo run --release --example cost`.
+  path (`Fft`: f64, the bass FFT on every frame) to it bit for bit, and
+  `single_precision_stays_close_to_cava` holds the default (`FastFft`: f32,
+  half-size complex FFTs unpacked per bar, the bass one on decimated input)
+  to 1/2000 of a bar's height. The exact path keeps cava's unfused
+  arithmetic; the default fuses with `fma`. A change to `src/cava.rs` keeps
+  both passing; its cost is `cargo run --release --example cost`, and
+  `-- 0 cold` times frames that start from cold caches, as the visualiser's
+  do.
 - **The swap is most of a frame.** On i915 the submission inside
   `eglSwapBuffers` costs 150-190 µs of kernel time a frame, against 12-25 µs
   for the analysis: a frame not drawn is the saving that counts.

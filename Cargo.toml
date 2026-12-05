@@ -39,6 +39,7 @@ wayland-protocols = "0.32"
 wayland-protocols-wlr = "0.3.1"
 pipewire = { version = "0.10", features = ["v0_3_44"] }
 realfft = "3.5"
+rustfft = "6.4"
 
 # A long-lived background process on a laptop: build time traded for a
 # smaller, tighter binary

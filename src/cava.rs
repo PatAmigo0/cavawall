@@ -11,10 +11,9 @@
 //! change that moves a bar is opt-out: unless `precise`, the FFTs run in f32
 //! and the bass one on the input filtered and kept at an eighth of the rate
 
-use crate::math::fma64;
+use crate::math::{fma, fma64};
 use realfft::num_complex::Complex;
-use realfft::num_traits::Float;
-use realfft::{FftNum, RealFftPlanner, RealToComplex};
+use realfft::{RealFftPlanner, RealToComplex};
 use std::sync::Arc;
 
 /// cava's `[general]` and `[smoothing]` keys, resolved
@@ -37,9 +36,9 @@ pub struct Settings {
     pub low_cut_off: u32,
     pub high_cut_off: u32,
     /// The FFTs as cava runs them, in f64 and the bass one on every frame.
-    /// Off, they run in f32 and the bass one on an eighth of the frames, for
-    /// under half the cost, and a bar lands within 1/2000 of its height of
-    /// cava's
+    /// Off, they run in f32 at half size, unpacked per bar, and the bass one
+    /// on an eighth of the frames, for about a quarter of the cost; a bar
+    /// lands within 1/2000 of its height of cava's
     pub precise: bool,
 }
 
@@ -82,26 +81,12 @@ const PENDING_CAP: usize = 16_384;
 /// analysis settles and stops working
 const FLUSH: f64 = 1e-30;
 
-/// The float an FFT runs in
-trait Sample: FftNum + Float + From<i16> + Into<f64> {}
-impl Sample for f32 {}
-impl Sample for f64 {}
-
-/// One FFT of the two cavacore runs: its window, plan and buffers
-struct Fft<T: Sample> {
-    size: usize,
-    /// The Hann window in the ring's oldest-first order: cava fills newest
-    /// first, and this is its window reversed to match
-    window: Box<[T]>,
-    plan: Arc<dyn RealToComplex<T>>,
-    input: Box<[T]>,
-    /// Left and right spectra
-    spectra: [Box<[Complex<T>]>; 2],
-    scratch: Box<[Complex<T>]>,
-    /// Empty, or per bin what brings a decimated FFT's magnitudes back to
-    /// the full one's: the filter's response undone, and the gain of keeping
-    /// an eighth of the frames
-    weights: Box<[f64]>,
+/// What a band sum needs of an FFT: one channel's spectrum over the newest
+/// frames of its ring, and a bar's summed magnitudes in it
+trait Spectrum<S> {
+    /// `ring` is one channel, oldest frame at `head`
+    fn run(&mut self, ring: &[S], head: usize);
+    fn band(&self, bins: std::ops::Range<usize>) -> f64;
 }
 
 /// cava's Hann window over `len` frames, at frame `n`
@@ -109,79 +94,223 @@ fn hann(n: f64, len: usize) -> f64 {
     0.5 * (1.0 - (2.0 * std::f64::consts::PI * n / (len - 1) as f64).cos())
 }
 
-impl<T: Sample> Fft<T> {
-    fn new(size: usize, planner: &mut RealFftPlanner<T>) -> Self {
-        Self::with_window(size, (0..size).map(|i| hann((size - 1 - i) as f64, size)), Box::default(), planner)
+/// One FFT as cava runs it, for the exact path: the whole window, a real
+/// FFT, the whole spectrum
+struct Fft {
+    size: usize,
+    window: Box<[f64]>,
+    plan: Arc<dyn RealToComplex<f64>>,
+    input: Box<[f64]>,
+    /// One channel at a time: the other reuses the buffers while they are
+    /// still in cache
+    spectrum: Box<[Complex<f64>]>,
+    scratch: Box<[Complex<f64>]>,
+}
+
+impl Fft {
+    fn new(size: usize, planner: &mut RealFftPlanner<f64>) -> Self {
+        let plan = planner.plan_fft_forward(size);
+        Self {
+            size,
+            window: (0..size).map(|i| hann((size - 1 - i) as f64, size)).collect(),
+            input: plan.make_input_vec().into_boxed_slice(),
+            spectrum: plan.make_output_vec().into_boxed_slice(),
+            scratch: plan.make_scratch_vec().into_boxed_slice(),
+            plan,
+        }
+    }
+}
+
+impl<S: Copy> Spectrum<S> for Fft
+where
+    f64: From<S>,
+{
+    fn run(&mut self, ring: &[S], head: usize) {
+        let start = (head + ring.len() - self.size) % ring.len();
+        let first = &ring[start..(start + self.size).min(ring.len())];
+        let second = &ring[..self.size - first.len()];
+        let (a, b) = self.input.split_at_mut(first.len());
+        let (wa, wb) = self.window.split_at(first.len());
+        for ((x, s), w) in a.iter_mut().zip(first).zip(wa) {
+            *x = *w * f64::from(*s);
+        }
+        for ((x, s), w) in b.iter_mut().zip(second).zip(wb) {
+            *x = *w * f64::from(*s);
+        }
+        self.plan
+            .process_with_scratch(&mut self.input, &mut self.spectrum, &mut self.scratch)
+            .expect("buffers come from the plan");
     }
 
-    /// The bass FFT of `full` frames, run on `Decimated` input: the same
+    /// The square root of the square sum where cava calls hypot: the same
+    /// to the last bit or two, at a fraction of the cost
+    fn band(&self, bins: std::ops::Range<usize>) -> f64 {
+        self.spectrum[bins].iter().map(|c| fma64(c.re, c.re, c.im * c.im).sqrt()).sum()
+    }
+}
+
+/// The default path's FFT: a complex FFT of half the size over the windowed
+/// frames taken in pairs, in place, and no spectrum kept. A bar unpacks the
+/// bins it sums from that transform as it sums them, so bins no bar reads,
+/// most of them, are never unpacked, and nothing is written for them
+struct FastFft {
+    size: usize,
+    /// The first half of the symmetric window, which the second half mirrors
+    half_window: Box<[f32]>,
+    /// The windowed frames as pairs, then their transform
+    buf: Box<[Complex<f32>]>,
+    scratch: Box<[Complex<f32>]>,
+    plan: Arc<dyn rustfft::Fft<f32>>,
+    /// e^(-2 pi i k / size) for every bin a bar reads
+    twiddles: Box<[Complex<f32>]>,
+    /// On decimated frames, per bin, what turns twice a magnitude into the
+    /// full FFT's: the filter undone and the kept eighth made up. Empty
+    /// otherwise, where it is a half for every bin
+    weights: Box<[f32]>,
+}
+
+impl FastFft {
+    /// `bins` is one past the highest bin a bar reads
+    fn new(size: usize, bins: usize, planner: &mut rustfft::FftPlanner<f32>) -> Self {
+        Self::build(size, |n| hann(n as f64, size), None, bins, planner)
+    }
+
+    /// The bass FFT of `full` frames, run on `Decimated` frames: the same
     /// span and bins with an eighth of the frames. Its window is the full
-    /// one sampled at each kept frame's centre
-    fn decimated(full: usize, planner: &mut RealFftPlanner<T>) -> Self {
+    /// one taken at each kept frame's centre
+    fn decimated(full: usize, bins: usize, planner: &mut rustfft::FftPlanner<f32>) -> Self {
         let size = full / DECIMATE;
-        let at = |j: usize| hann((j * DECIMATE) as f64 + (DECIMATE - 1) as f64 / 2.0, full);
-        let sum = |n: usize, w: &dyn Fn(usize) -> f64| (0..n).map(w).sum::<f64>();
+        let at = |j: usize| hann(fma64(j as f64, DECIMATE as f64, (DECIMATE - 1) as f64 / 2.0), full);
         let gain = f64::from(TAPS.iter().sum::<i32>());
-        let scale = sum(full, &|n| hann(n as f64, full)) / (sum(size, &at) * gain);
+        let scale = (0..full).map(|n| hann(n as f64, full)).sum::<f64>() / ((0..size).map(at).sum::<f64>() * gain);
         // The filter is a running sum of DECIMATE twice over
         let response = |k: usize| {
             let half = std::f64::consts::PI * k as f64 / full as f64;
             if k == 0 { 1.0 } else { ((DECIMATE as f64 * half).sin() / (DECIMATE as f64 * half.sin())).powi(2) }
         };
-        let weights = (0..=size / 2).map(|k| scale / response(k)).collect();
-        Self::with_window(size, (0..size).map(at), weights, planner)
+        Self::build(size, at, Some(&|k| 0.5 * scale / response(k)), bins, planner)
     }
 
-    fn with_window(size: usize, window: impl Iterator<Item = f64>, weights: Box<[f64]>, planner: &mut RealFftPlanner<T>) -> Self {
-        let plan = planner.plan_fft_forward(size);
+    fn build(size: usize, window: impl Fn(usize) -> f64, weight: Option<&dyn Fn(usize) -> f64>, bins: usize, planner: &mut rustfft::FftPlanner<f32>) -> Self {
+        let plan = planner.plan_fft_forward(size / 2);
+        let turn = |k: usize| {
+            let a = -2.0 * std::f64::consts::PI * k as f64 / size as f64;
+            Complex::new(a.cos() as f32, a.sin() as f32)
+        };
         Self {
             size,
-            window: window.map(|w| T::from_f64(w).unwrap_or_else(T::zero)).collect(),
-            input: plan.make_input_vec().into_boxed_slice(),
-            spectra: [plan.make_output_vec().into_boxed_slice(), plan.make_output_vec().into_boxed_slice()],
-            scratch: plan.make_scratch_vec().into_boxed_slice(),
+            half_window: (0..size / 2).map(|n| window(n) as f32).collect(),
+            buf: vec![Complex::new(0.0, 0.0); size / 2].into_boxed_slice(),
+            scratch: vec![Complex::new(0.0, 0.0); plan.get_inplace_scratch_len()].into_boxed_slice(),
+            twiddles: (0..bins).map(turn).collect(),
+            weights: weight.map_or_else(Box::default, |w| (0..bins).map(|k| w(k) as f32).collect()),
             plan,
-            weights,
         }
     }
+}
 
-    /// The spectra of the newest `size` frames of the ring, windowed, for
-    /// the channels in use; `head` is the ring's oldest frame
-    fn run<S: Copy>(&mut self, ring: &[[S; 2]], head: usize, used: [bool; 2])
-    where
-        T: From<S>,
-    {
-        let start = (head + ring.len() - self.size) % ring.len();
-        let first = &ring[start..(start + self.size).min(ring.len())];
-        let second = &ring[..self.size - first.len()];
-        for ch in (0..2).filter(|&ch| used[ch]) {
-            let (a, b) = self.input.split_at_mut(first.len());
-            let (wa, wb) = self.window.split_at(first.len());
-            for ((x, f), w) in a.iter_mut().zip(first).zip(wa) {
-                *x = *w * <T as From<S>>::from(f[ch]);
-            }
-            for ((x, f), w) in b.iter_mut().zip(second).zip(wb) {
-                *x = *w * <T as From<S>>::from(f[ch]);
-            }
-            self.plan
-                .process_with_scratch(&mut self.input, &mut self.spectra[ch], &mut self.scratch)
-                .expect("buffers come from the plan");
-        }
+/// `src` windowed into `dst`, which sit at window position `from` on: the
+/// first half of the window read forwards, the second half backwards
+#[inline]
+fn windowed<S: Copy>(dst: &mut [f32], src: &[S], from: usize, half: &[f32])
+where
+    f32: From<S>,
+{
+    let h = half.len();
+    let split = h.saturating_sub(from).min(dst.len());
+    let (d1, d2) = dst.split_at_mut(split);
+    let (s1, s2) = src.split_at(split);
+    for ((d, s), w) in d1.iter_mut().zip(s1).zip(&half[from.min(h)..from.min(h) + split]) {
+        *d = *w * f32::from(*s);
+    }
+    if d2.is_empty() {
+        return;
+    }
+    let p = from + split;
+    let back = &half[2 * h - p - d2.len()..2 * h - p];
+    for ((d, s), w) in d2.iter_mut().zip(s2).zip(back.iter().rev()) {
+        *d = *w * f32::from(*s);
+    }
+}
+
+/// Twice bin k's magnitude, from the half-size transform's bins k and
+/// m - k: the even frames' spectrum plus the odd frames' turned by w
+#[inline]
+fn unpacked(a: Complex<f32>, mirror: Complex<f32>, w: Complex<f32>) -> f32 {
+    let (sr, si) = (a.re + mirror.re, a.im - mirror.im);
+    let (dr, di) = (a.re - mirror.re, a.im + mirror.im);
+    let xr = fma(w.im, dr, fma(w.re, di, sr));
+    let xi = fma(w.im, di, fma(-w.re, dr, si));
+    fma(xr, xr, xi * xi).sqrt()
+}
+
+impl<S: Copy> Spectrum<S> for FastFft
+where
+    f32: From<S>,
+{
+    fn run(&mut self, ring: &[S], head: usize) {
+        let n = self.size;
+        let start = (head + ring.len() - n) % ring.len();
+        let first = &ring[start..(start + n).min(ring.len())];
+        let second = &ring[..n - first.len()];
+        // SAFETY: Complex<f32> is repr(C) of two f32, so the buffer is
+        // exactly `n` f32 in a row: the real frames the transform pairs up
+        let x = unsafe { std::slice::from_raw_parts_mut(self.buf.as_mut_ptr().cast::<f32>(), n) };
+        let (x1, x2) = x.split_at_mut(first.len());
+        windowed(x1, first, 0, &self.half_window);
+        windowed(x2, second, first.len(), &self.half_window);
+        self.plan.process_with_scratch(&mut self.buf, &mut self.scratch);
     }
 
-    /// Bar `n`'s summed magnitudes in channel `ch`. The square root of the
-    /// square sum where cava calls hypot: the same to the last bit or two,
-    /// at a fraction of the cost
-    fn band(&self, ch: usize, bins: std::ops::Range<usize>) -> f64 {
-        let magnitude = |c: &Complex<T>| -> f64 {
-            let sq = if cfg!(target_feature = "fma") { c.re.mul_add(c.re, c.im * c.im) } else { c.re * c.re + c.im * c.im };
-            sq.sqrt().into()
-        };
-        let spectrum = &self.spectra[ch][bins.clone()];
-        if self.weights.is_empty() {
-            return spectrum.iter().map(magnitude).sum();
+    fn band(&self, bins: std::ops::Range<usize>) -> f64 {
+        let (z, m) = (&*self.buf, self.buf.len());
+        let weight = |k: usize| self.weights.get(k).copied().unwrap_or(0.5);
+        let mut sum = 0.0f32;
+        let (mut lo, hi) = (bins.start, bins.end.min(m + 1));
+        if lo == 0 && hi > 0 {
+            sum = fma(unpacked(z[0], z[0], self.twiddles[0]), weight(0), sum);
+            lo = 1;
         }
-        spectrum.iter().zip(&self.weights[bins]).map(|(c, w)| magnitude(c) * w).sum()
+        let top = hi.min(m);
+        if lo < top {
+            // Bin k pairs with m - k: forwards through one, backwards
+            // through the other, eight lanes at a time
+            let fwd = &z[lo..top];
+            let back = &z[m - top + 1..=m - lo];
+            let tw = &self.twiddles[lo..top];
+            let (len, chunks) = (fwd.len(), fwd.len() / 8);
+            let mut acc = [0.0f32; 8];
+            let mut rest = 0.0f32;
+            if self.weights.is_empty() {
+                for c in 0..chunks {
+                    let (f, b, t) = (&fwd[c * 8..c * 8 + 8], &back[len - c * 8 - 8..len - c * 8], &tw[c * 8..c * 8 + 8]);
+                    for j in 0..8 {
+                        acc[j] += unpacked(f[j], b[7 - j], t[j]);
+                    }
+                }
+                for i in chunks * 8..len {
+                    rest += unpacked(fwd[i], back[len - 1 - i], tw[i]);
+                }
+                sum = fma(0.5, acc.iter().sum::<f32>() + rest, sum);
+            } else {
+                let wt = &self.weights[lo..top];
+                for c in 0..chunks {
+                    let (f, b, t) = (&fwd[c * 8..c * 8 + 8], &back[len - c * 8 - 8..len - c * 8], &tw[c * 8..c * 8 + 8]);
+                    let w = &wt[c * 8..c * 8 + 8];
+                    for j in 0..8 {
+                        acc[j] = fma(unpacked(f[j], b[7 - j], t[j]), w[j], acc[j]);
+                    }
+                }
+                for i in chunks * 8..len {
+                    rest = fma(unpacked(fwd[i], back[len - 1 - i], tw[i]), wt[i], rest);
+                }
+                sum += acc.iter().sum::<f32>() + rest;
+            }
+        }
+        if hi > m {
+            sum = fma(unpacked(z[0], z[0], Complex::new(-1.0, 0.0)), weight(m), sum);
+        }
+        f64::from(sum)
     }
 }
 
@@ -192,9 +321,9 @@ const DECIMATE: usize = 8;
 const TAPS: [i32; 15] = [1, 2, 3, 4, 5, 6, 7, 8, 7, 6, 5, 4, 3, 2, 1];
 
 /// The input low-passed and kept at an eighth of the rate, as long as the
-/// bass FFT's span, oldest first from `head`
+/// bass FFT's span: left then right, each oldest first from `head`
 struct Decimated {
-    ring: Box<[[f32; 2]]>,
+    ring: Box<[f32]>,
     head: usize,
     /// Input frames taken since the last one kept
     since: usize,
@@ -202,44 +331,45 @@ struct Decimated {
 
 impl Decimated {
     fn new(len: usize) -> Self {
-        Self { ring: vec![[0.0; 2]; len].into_boxed_slice(), head: 0, since: 0 }
+        Self { ring: vec![0.0; len * 2].into_boxed_slice(), head: 0, since: 0 }
     }
 
-    /// Keep every eighth of the `count` newest frames in `raw`, which end
-    /// before `end`. Silent ones filter to silence
-    fn push(&mut self, raw: &[[i16; 2]], end: usize, count: usize, silent: bool) {
-        let len = raw.len();
+    /// Keep every eighth of the `count` newest frames of the planar `raw`,
+    /// which end before `end`. Silent ones filter to silence
+    fn push(&mut self, raw: &[i16], end: usize, count: usize, silent: bool) {
+        let (len, kept) = (raw.len() / 2, self.ring.len() / 2);
+        let (left, right) = raw.split_at(len);
+        let (l, r) = self.ring.split_at_mut(kept);
         let mut i = DECIMATE - 1 - self.since;
         while i < count {
-            self.ring[self.head] = if silent { [0.0; 2] } else { lowpass(raw, (end + len - count + i) % len) };
-            self.head = (self.head + 1) % self.ring.len();
+            let at = (end + len - count + i) % len;
+            (l[self.head], r[self.head]) = if silent { (0.0, 0.0) } else { (lowpass(left, at), lowpass(right, at)) };
+            self.head = (self.head + 1) % kept;
             i += DECIMATE;
         }
         self.since = (self.since + count) % DECIMATE;
     }
 }
 
-/// The filtered frame at `at` in `raw`, from it and the ones before it
-fn lowpass(raw: &[[i16; 2]], at: usize) -> [f32; 2] {
-    let mut sum = [0i32; 2];
-    let mut add = |f: [i16; 2], h: i32| {
-        sum[0] += h * i32::from(f[0]);
-        sum[1] += h * i32::from(f[1]);
-    };
-    if at + 1 >= TAPS.len() {
-        raw[at + 1 - TAPS.len()..=at].iter().zip(TAPS).for_each(|(f, h)| add(*f, h));
+/// The filtered frame at `at` in one channel, from it and the ones before
+fn lowpass(ch: &[i16], at: usize) -> f32 {
+    let sum: i32 = if at + 1 >= TAPS.len() {
+        ch[at + 1 - TAPS.len()..=at].iter().zip(TAPS).map(|(s, h)| h * i32::from(*s)).sum()
     } else {
-        let start = at + raw.len() + 1 - TAPS.len();
-        TAPS.iter().enumerate().for_each(|(m, &h)| add(raw[(start + m) % raw.len()], h));
-    }
+        let start = at + ch.len() + 1 - TAPS.len();
+        TAPS.iter().enumerate().map(|(m, &h)| h * i32::from(ch[(start + m) % ch.len()])).sum()
+    };
     // Exact: at most 2^21 in size
-    [sum[0] as f32, sum[1] as f32]
+    sum as f32
 }
 
-/// Both FFTs, in the precision asked for
+/// Both FFTs, the bass one first
 enum Ffts {
-    Single(Fft<f32>, Fft<f32>),
-    Double(Fft<f64>, Fft<f64>),
+    /// The default: f32, no spectrum kept, the bass FFT on decimated frames
+    /// when its bars allow
+    Fast(FastFft, FastFft),
+    /// As cava runs them
+    Exact(Fft, Fft),
 }
 
 /// Which FFT bins each bar sums, and its eq
@@ -252,36 +382,26 @@ struct Bands {
 
 impl Bands {
     /// Each bar's eq'd sum of its bins, both channels into `out`, left
-    /// first. An FFT no bar reads is not run: past 100 Hz the bass one's
+    /// first: one channel's FFTs and sums, then the other's in the same
+    /// buffers. An FFT no bar reads is not run: past 100 Hz the bass one's
     /// only use is the bars below it
-    fn fill<T, S>(&self, ffts: (&mut Fft<T>, &mut Fft<T>), input: Input<'_, S>, used: [bool; 2], out: &mut [f64])
-    where
-        T: Sample + From<S>,
-        S: Copy,
-    {
-        let (bass, treble) = ffts;
+    fn fill<B: Spectrum<S>, T: Spectrum<i16>, S: Copy>(&self, bass: &mut B, treble: &mut T, raw: (&[i16], usize), low: (&[S], usize), used: [bool; 2], out: &mut [f64]) {
         let bars = self.eq.len();
-        if self.bass > 0 {
-            bass.run(input.bass.0, input.bass.1, used);
-        }
-        if self.bass < bars {
-            treble.run(input.raw.0, input.raw.1, used);
-        }
-        for n in 0..bars {
-            let fft = if n < self.bass { &*bass } else { &*treble };
-            for ch in (0..2).filter(|&ch| used[ch]) {
-                out[n + ch * bars] = fft.band(ch, self.bins[n].clone()) * self.eq[n];
+        let (rl, ll) = (raw.0.len() / 2, low.0.len() / 2);
+        for ch in (0..2).filter(|&ch| used[ch]) {
+            let out = &mut out[ch * bars..(ch + 1) * bars];
+            if self.bass > 0 {
+                bass.run(&low.0[ch * ll..(ch + 1) * ll], low.1);
+            }
+            if self.bass < bars {
+                treble.run(&raw.0[ch * rl..(ch + 1) * rl], raw.1);
+            }
+            for (n, v) in out.iter_mut().enumerate() {
+                let sum = if n < self.bass { bass.band(self.bins[n].clone()) } else { treble.band(self.bins[n].clone()) };
+                *v = sum * self.eq[n];
             }
         }
     }
-}
-
-/// What the FFTs read: the input ring and its head, and the bass FFT's,
-/// which is the same ring or a decimated one
-#[derive(Clone, Copy)]
-struct Input<'a, S> {
-    raw: (&'a [[i16; 2]], usize),
-    bass: (&'a [[S; 2]], usize),
 }
 
 /// cavacore's plan and state, for stereo input
@@ -296,16 +416,16 @@ struct Plan {
     /// The channels anything shows: a one-sided layout leaves the other
     /// channel's FFTs and smoothing undone, and its bars at zero
     used: [bool; 2],
-    /// The newest frames, left and right, as many as the bass FFT takes;
-    /// `head` is the oldest and the next one written
-    ring: Box<[[i16; 2]]>,
+    /// The newest frames, left then right, `len` each, as many as the bass
+    /// FFT takes; `head` is the oldest and the next one written
+    ring: Box<[i16]>,
+    len: usize,
     head: usize,
-    /// Frames since the last that was not silent, up to the ring's length:
-    /// at the length, every window is silent and its spectrum zero
+    /// Frames since the last that was not silent, up to `len`: at `len`,
+    /// every window is silent and its spectrum zero
     quiet: usize,
-    /// The bass FFT, twice cava's size, and the treble one
     ffts: Ffts,
-    /// In f32, what the bass FFT reads
+    /// For the fast bass FFT, when it runs on decimated frames
     decimated: Option<Decimated>,
     bands: Bands,
     /// Per bar of both channels, left first
@@ -425,15 +545,18 @@ impl Plan {
         }
         let bass_size = size * 2;
         let (bins, eq, bass_bars) = bands(bars, rate, bass_size, size, low, high);
+        // One past the highest bin each FFT's bars read
+        let top = |r: &[std::ops::Range<usize>]| r.iter().map(|b| b.end).max().unwrap_or(1);
+        let (bass_top, treble_top) = (top(&bins[..bass_bars]), top(&bins[bass_bars..]));
         // Decimated, the bass bins must stay under the kept rate's Nyquist
-        let decimate = !precise && bins[..bass_bars].iter().all(|b| b.end <= bass_size / DECIMATE / 2 + 1);
+        let decimate = !precise && bass_top <= bass_size / DECIMATE / 2 + 1;
         let ffts = if precise {
             let mut planner = RealFftPlanner::new();
-            Ffts::Double(Fft::new(bass_size, &mut planner), Fft::new(size, &mut planner))
+            Ffts::Exact(Fft::new(bass_size, &mut planner), Fft::new(size, &mut planner))
         } else {
-            let mut planner = RealFftPlanner::new();
-            let bass = if decimate { Fft::decimated(bass_size, &mut planner) } else { Fft::new(bass_size, &mut planner) };
-            Ffts::Single(bass, Fft::new(size, &mut planner))
+            let mut planner = rustfft::FftPlanner::new();
+            let bass = if decimate { FastFft::decimated(bass_size, bass_top, &mut planner) } else { FastFft::new(bass_size, bass_top, &mut planner) };
+            Ffts::Fast(bass, FastFft::new(size, treble_top, &mut planner))
         };
         let zeros = || vec![0.0; bars * 2].into_boxed_slice();
         Ok(Self {
@@ -445,7 +568,8 @@ impl Plan {
             frame_skip: 1,
             noise_reduction,
             used,
-            ring: vec![[0; 2]; bass_size].into_boxed_slice(),
+            ring: vec![0; bass_size * 2].into_boxed_slice(),
+            len: bass_size,
             head: 0,
             quiet: bass_size,
             ffts,
@@ -461,7 +585,7 @@ impl Plan {
     /// `cava_execute`: `new` frames in, both channels' bars out, left first
     #[expect(clippy::suboptimal_flops, reason = "cavacore's unfused arithmetic, so the frames match its own")]
     fn execute(&mut self, new: &[[i16; 2]], out: &mut [f64]) {
-        let len = self.ring.len();
+        let len = self.len;
         // cava keeps the oldest of an oversized batch
         let new = &new[..new.len().min(len)];
         let mut silence = true;
@@ -481,9 +605,16 @@ impl Plan {
             // Silence written over silence changes nothing but where the
             // oldest frame is
             if !(silence && was_silent) {
-                let (head, tail) = new.split_at(new.len().min(len - self.head));
-                self.ring[self.head..self.head + head.len()].copy_from_slice(head);
-                self.ring[..tail.len()].copy_from_slice(tail);
+                let (l, r) = self.ring.split_at_mut(len);
+                let (a, b) = new.split_at(new.len().min(len - self.head));
+                for ((l, r), f) in l[self.head..].iter_mut().zip(&mut r[self.head..]).zip(a) {
+                    *l = f[0];
+                    *r = f[1];
+                }
+                for ((l, r), f) in l.iter_mut().zip(r.iter_mut()).zip(b) {
+                    *l = f[0];
+                    *r = f[1];
+                }
             }
             self.head = (self.head + new.len()) % len;
             if let Some(d) = &mut self.decimated {
@@ -494,9 +625,9 @@ impl Plan {
         if self.quiet < len {
             let raw = (&*self.ring, self.head);
             match (&mut self.ffts, &self.decimated) {
-                (Ffts::Single(bass, treble), Some(d)) => self.bands.fill((bass, treble), Input { raw, bass: (&d.ring, d.head) }, self.used, out),
-                (Ffts::Single(bass, treble), None) => self.bands.fill((bass, treble), Input { raw, bass: raw }, self.used, out),
-                (Ffts::Double(bass, treble), _) => self.bands.fill((bass, treble), Input { raw, bass: raw }, self.used, out),
+                (Ffts::Fast(bass, treble), Some(d)) => self.bands.fill(bass, treble, raw, (&*d.ring, d.head), self.used, out),
+                (Ffts::Fast(bass, treble), None) => self.bands.fill(bass, treble, raw, raw, self.used, out),
+                (Ffts::Exact(bass, treble), _) => self.bands.fill(bass, treble, raw, raw, self.used, out),
             }
         } else {
             out.fill(0.0);
@@ -510,26 +641,12 @@ impl Plan {
         let framerate_mod = 66.0 / self.framerate;
         let gravity_mod = framerate_mod.powf(2.5) * 2.0 / self.noise_reduction;
         let integral_mod = framerate_mod.powf(0.1);
-        let mut overshoot = false;
-        for (n, v) in out.iter_mut().enumerate() {
-            if *v < self.prev[n] && self.noise_reduction > 0.1 {
-                *v = (self.peak[n] * (1.0 - self.fall[n] * self.fall[n] * gravity_mod)).max(0.0);
-                self.fall[n] += 0.028;
-            } else {
-                self.peak[n] = *v;
-                self.fall[n] = 0.0;
-            }
-            self.prev[n] = *v;
-            *v += self.mem[n] * self.noise_reduction / integral_mod;
-            if *v < FLUSH {
-                *v = 0.0;
-            }
-            self.mem[n] = *v;
-            if self.autosens && *v > 1.0 {
-                overshoot = true;
-                *v = 1.0;
-            }
-        }
+        let bars = &mut Bars { out, fall: &mut self.fall, mem: &mut self.mem, peak: &mut self.peak, prev: &mut self.prev };
+        let mods = (self.noise_reduction, gravity_mod, integral_mod);
+        let overshoot = match self.ffts {
+            Ffts::Fast(..) => smooth::<true>(bars, mods, self.autosens),
+            Ffts::Exact(..) => smooth::<false>(bars, mods, self.autosens),
+        };
         if self.autosens {
             if overshoot {
                 self.sens *= 1.0 - 0.02 * framerate_mod;
@@ -547,8 +664,50 @@ impl Plan {
     /// until a sample is not
     #[cfg(test)]
     fn settled(&self) -> bool {
-        self.quiet == self.ring.len() && self.mem.iter().chain(&*self.prev).all(|v| *v == 0.0)
+        self.quiet == self.len && self.mem.iter().chain(&*self.prev).all(|v| *v == 0.0)
     }
+}
+
+/// The smoothing state of every bar, borrowed apart
+struct Bars<'a> {
+    out: &'a mut [f64],
+    fall: &'a mut [f64],
+    mem: &'a mut [f64],
+    peak: &'a mut [f64],
+    prev: &'a mut [f64],
+}
+
+/// cavacore's falloff and integral over every bar, with selects where it
+/// branches, so there is nothing for the branch predictor to guess and the
+/// compiler can fill lanes. `FUSED` folds each multiply-add into one; off,
+/// the arithmetic is cavacore's, step for step, for its bits. True when a
+/// bar went over 1 with automatic sensitivity on
+#[expect(clippy::suboptimal_flops, reason = "cavacore's unfused arithmetic, so the frames match its own")]
+#[expect(clippy::needless_bitwise_bool, reason = "a lazy && is the branch this loop does without")]
+#[inline(never)]
+fn smooth<const FUSED: bool>(b: &mut Bars<'_>, (noise_reduction, gravity_mod, integral_mod): (f64, f64, f64), autosens: bool) -> bool {
+    let gate = noise_reduction > 0.1;
+    let integral = noise_reduction / integral_mod;
+    let mut overshoot = false;
+    let n = b.out.len();
+    let (fall, mem, peak, prev) = (&mut b.fall[..n], &mut b.mem[..n], &mut b.peak[..n], &mut b.prev[..n]);
+    for i in 0..n {
+        let v = b.out[i];
+        let falling = gate & (v < prev[i]);
+        let held = if FUSED { fma64(-fall[i] * fall[i], gravity_mod, 1.0) } else { 1.0 - fall[i] * fall[i] * gravity_mod };
+        let fallen = (peak[i] * held).max(0.0);
+        let shown = if falling { fallen } else { v };
+        peak[i] = if falling { peak[i] } else { v };
+        fall[i] = if falling { fall[i] + 0.028 } else { 0.0 };
+        prev[i] = shown;
+        let summed = if FUSED { fma64(mem[i], integral, shown) } else { shown + mem[i] * noise_reduction / integral_mod };
+        let kept = if summed < FLUSH { 0.0 } else { summed };
+        mem[i] = kept;
+        let over = autosens & (kept > 1.0);
+        overshoot |= over;
+        b.out[i] = if over { 1.0 } else { kept };
+    }
+    overshoot
 }
 
 /// cava.c's frame: what to take from the input, the plan, the output stage
