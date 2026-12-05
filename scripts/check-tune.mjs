@@ -12,7 +12,7 @@ const head = '// ---------------------------------------------------------------
 const from = script.indexOf(head);
 const to = script.indexOf('\n// ----------------------------------------------------------------', from + head.length);
 const lib = new Function(`${script.slice(from, to)}
-return {wrapDeg, lerpDeg, spanOf, spanX, spanY, rdpIdx, fitSpline, snapPolyline, gradField, edgeNearF, Livewire};`)();
+return {wrapDeg, lerpDeg, spanOf, spanX, spanY, spanDX, spanDY, rdpIdx, fitSpline, snapPolyline, gradField, edgeNearF, Livewire};`)();
 
 let failed = 0;
 function check(name, ok, detail) {
@@ -145,6 +145,19 @@ const wirePic = picture(480, 320, (x, y) => mix([150, 150, 150], [30, 30, 30], M
   lib.spanOf(c, 0, o);
   check('tension 1 runs straight between corners', Math.abs(lib.spanY(o, 0.37) - 0.5 * lib.spanX(o, 0.37)) < 1e-9);
   check('angles blend the short way', Math.abs(lib.lerpDeg(170, -170, 0.5) - 180) < 1e-9 && lib.wrapDeg(190) === -170);
+}
+// The tangent bars lean from is the curve's own derivative, corners included
+{
+  const P = [{x: 0, y: 0, t: 0}, {x: 100, y: 40, t: 0.3}, {x: 180, y: -20, t: 1}, {x: 260, y: 30, t: -0.5}], o = new Float64Array(8), h = 1e-5;
+  let worst = 0;
+  for (let i = 0; i < P.length - 1; i++) {
+    lib.spanOf(P, i, o);
+    for (let t = 0.05; t < 1; t += 0.1) {
+      const fx = (lib.spanX(o, t + h) - lib.spanX(o, t - h)) / (2 * h), fy = (lib.spanY(o, t + h) - lib.spanY(o, t - h)) / (2 * h);
+      worst = Math.max(worst, Math.abs(fx - lib.spanDX(o, t)), Math.abs(fy - lib.spanDY(o, t)));
+    }
+  }
+  check('the tangent is the curve\'s derivative', worst < 1e-4, `off by ${worst.toExponential(1)} px`);
 }
 
 process.exit(failed ? 1 : 0);

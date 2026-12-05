@@ -266,6 +266,9 @@ function spanOf(pts, i, o) {
 }
 function spanX(o, t) { return ((o[0] * t + o[1]) * t + o[2]) * t + o[3]; }
 function spanY(o, t) { return ((o[4] * t + o[5]) * t + o[6]) * t + o[7]; }
+// Their derivatives in t: which way the path runs there
+function spanDX(o, t) { return (3 * o[0] * t + 2 * o[1]) * t + o[2]; }
+function spanDY(o, t) { return (3 * o[4] * t + 2 * o[5]) * t + o[6]; }
 
 // Ramer-Douglas-Peucker: the indices to keep so every dropped point lies
 // within eps of the polyline through them
@@ -675,7 +678,7 @@ function load(W, ctx) {
   S.reveal.source = S.bars.reveal_source || (ctx.reveal_source ? 'auto' : 'wallpaper');
   S.reveal.filter = parseFilter(S.bars.reveal_filter || '');
   const c = W.curve || {};
-  S.curve = {bars: c.bars, fit: c.fit || 'cover', height: c.height, width: c.width};
+  S.curve = {bars: c.bars, fit: c.fit || 'cover', height: c.height, width: c.width, gap: c.gap};
   // Occluders, whichever way the file wrote them, become one list of named
   // shapes, and each path says which cut it: null is "all of them"
   S.occ = (c.occluder || []).filter(o => (o.points || []).length)
@@ -692,7 +695,7 @@ function load(W, ctx) {
       cut = [name];
     }
     return {pts: (p.points || []).map((v, k) => ({x: v[0], y: v[1], s: v[2] ?? 1, a: v.length > 3 ? v[3] : null, t: p.tension?.[k] ?? 0})),
-      bars: src === c.path ? (p.bars ?? null) : null, height: p.height ?? null, width: p.width ?? null,
+      bars: src === c.path ? (p.bars ?? null) : null, height: p.height ?? null, width: p.width ?? null, gap: p.gap ?? null,
       up: !!(p.upright ?? c.upright), fl: !!(p.flip ?? c.flip), cut, pal: src === c.path ? ownPal(p.colors) : null};
   }).filter(p => p.pts.length);
   if (!S.paths.length) S.paths = [newPath()];
@@ -710,7 +713,7 @@ function load(W, ctx) {
 
 function newPath() {
   const p = cp();
-  return {pts: [], bars: null, height: p ? p.height : null, width: p ? p.width : null, up: p ? p.up : true, fl: false, cut: null, pal: null};
+  return {pts: [], bars: null, height: p ? p.height : null, width: p ? p.width : null, gap: p ? p.gap : null, up: p ? p.up : true, fl: false, cut: null, pal: null};
 }
 
 // ---------------------------------------------------------------- colour
@@ -836,27 +839,26 @@ function circleBox() {
 }
 
 // The spline through a path's points as curve.rs densifies it, PER steps a
-// segment, in canvas pixels: position, scale, angle (NaN where the path
-// decides) and running length. Cached until the next edit
+// segment, in canvas pixels: position, tangent, scale and running length.
+// Cached until the next edit
 const PER = 16, denseCache = new WeakMap();
 function dense(pts) {
   const hit = denseCache.get(pts);
   if (hit && hit.ver === geomVer) return hit;
   const n = pts.length, m = n < 2 ? 0 : (n - 1) * PER + 1, W = base.width, H = base.height;
-  const d = {ver: geomVer, n: m, x: new Float32Array(m), y: new Float32Array(m), s: new Float32Array(m), a: new Float32Array(m), acc: new Float32Array(m)};
+  const d = {ver: geomVer, n: m, x: new Float32Array(m), y: new Float32Array(m), tx: new Float32Array(m), ty: new Float32Array(m), s: new Float32Array(m), acc: new Float32Array(m)};
   if (m) {
     const P = pts.map(q => ({x: q.x * W, y: q.y * H, t: q.t || 0})), o = new Float64Array(8);
     for (let i = 0; i < n - 1; i++) {
       spanOf(P, i, o);
-      const a1 = pts[i].a, a2 = pts[i + 1].a, s1 = pts[i].s, s2 = pts[i + 1].s;
+      const s1 = pts[i].s, s2 = pts[i + 1].s;
       for (let k = 0; k < PER; k++) {
         const t = k / PER, j = i * PER + k;
-        d.x[j] = spanX(o, t); d.y[j] = spanY(o, t); d.s[j] = s1 + (s2 - s1) * t;
-        d.a[j] = a1 != null && a2 != null ? lerpDeg(a1, a2, t) : a1 ?? a2 ?? NaN;
+        d.x[j] = spanX(o, t); d.y[j] = spanY(o, t); d.tx[j] = spanDX(o, t); d.ty[j] = spanDY(o, t); d.s[j] = s1 + (s2 - s1) * t;
       }
     }
     const last = pts[n - 1], j = m - 1;
-    d.x[j] = last.x * W; d.y[j] = last.y * H; d.s[j] = last.s; d.a[j] = last.a ?? NaN;
+    d.x[j] = last.x * W; d.y[j] = last.y * H; d.tx[j] = spanDX(o, 1); d.ty[j] = spanDY(o, 1); d.s[j] = last.s;
     for (let k = 1; k < m; k++) d.acc[k] = d.acc[k - 1] + Math.hypot(d.x[k] - d.x[k - 1], d.y[k] - d.y[k - 1]);
   }
   denseCache.set(pts, d);
@@ -893,18 +895,27 @@ function curveBars() {
   const f = fit(), outH = base.height / f.sy, outW = base.width / f.sx, bars = [];
   usable.forEach((pi, k) => {
     const d = ds[pi], P = S.paths[pi], N = counts[k], acc = d.acc, tot = acc[d.n - 1];
-    const reach = (P.height ?? S.curve.height ?? RENDER.path_height) * outH;
-    const width = (P.width ?? S.curve.width ?? RENDER.path_width) * outW;
+    const reach = (P.height ?? S.curve.height ?? RENDER.path_height) * outH, gap = P.gap ?? S.curve.gap;
+    // With a gap, a bar is its share of the path less that much of itself
+    const width = gap != null ? tot / Math.max(N, 1) / (1 + clamp(gap, 0, 10)) : (P.width ?? S.curve.width ?? RENDER.path_width) * outW;
     let seg = 0;
     for (let i = 0; i < N; i++) {
       const target = tot * (i + 0.5) / N;
       while (seg + 2 < d.n && acc[seg + 1] < target) seg++;
       const span = Math.max(acc[seg + 1] - acc[seg], 1e-6), t = clamp((target - acc[seg]) / span, 0, 1);
       const ax = d.x[seg], ay = d.y[seg], bx = d.x[seg + 1], by = d.y[seg + 1], s = d.s[seg] + (d.s[seg + 1] - d.s[seg]) * t;
-      let nx, ny;
-      if (!Number.isNaN(d.a[seg])) { const r = d.a[seg] * Math.PI / 180; nx = Math.sin(r); ny = -Math.cos(r); }
-      else if (P.up) { nx = 0; ny = -1; }
-      else { const dx = bx - ax, dy = by - ay, L = Math.hypot(dx, dy) || 1; nx = dy / L; ny = -dx / L; }
+      // The spline's own direction, which turns smoothly where its chords
+      // turn in jumps; the chord where a corner stops it
+      let nx = 0, ny = -1;
+      if (!P.up) {
+        let dx = d.tx[seg] + (d.tx[seg + 1] - d.tx[seg]) * t, dy = d.ty[seg] + (d.ty[seg + 1] - d.ty[seg]) * t, L = Math.hypot(dx, dy);
+        if (L <= 1e-6) { dx = bx - ax; dy = by - ay; L = Math.hypot(dx, dy); }
+        if (L > 1e-6) { nx = dy / L; ny = -dx / L; }
+      }
+      // Overrides on both ends of the segment blend; one alone fades into the path
+      const k = Math.min(Math.floor(seg / PER), P.pts.length - 2), u = (seg - k * PER + t) / PER, a1 = P.pts[k].a, a2 = P.pts[k + 1].a;
+      const ov = a1 != null && a2 != null ? [lerpDeg(a1, a2, u), 1] : a1 != null ? [a1, 1 - u] : a2 != null ? [a2, u] : null;
+      if (ov) { const r = lerpDeg(Math.atan2(nx, -ny) * 180 / Math.PI, ov[0], ov[1]) * Math.PI / 180; nx = Math.sin(r); ny = -Math.cos(r); }
       if (P.fl) { nx = -nx; ny = -ny; }
       bars.push({x: ax + (bx - ax) * t, y: ay + (by - ay) * t, nx, ny, reach: reach * s, width: width * s, path: pi});
     }
@@ -1917,23 +1928,30 @@ function buildInspector() {
   const pathRows = [
     {k: 'height', label: 'Reach', min: 0.01, max: 0.6, step: 0.005, def: () => S.curve.height ?? RENDER.path_height},
     {k: 'width', label: 'Width', min: 0.001, max: 0.04, step: 0.0005, def: () => S.curve.width ?? RENDER.path_width},
+    {k: 'gap', label: 'Gap', min: 0, max: 2, step: 0.01, def: () => S.curve.gap ?? null},
     {k: 'bars', label: 'Bars', min: 1, max: 256, step: 1, int: true, def: () => null},
   ];
+  const TITLES = {bars: 'Exactly this many on this path; reset to share the curve\'s count with the other paths',
+    gap: 'Space between bars, a fraction of a bar. Set, it sizes the bars from how far apart they sit, and Width stands aside'};
   for (const d of pathRows) {
     const el = document.createElement('div'); el.className = 'row';
-    el.innerHTML = `<label${d.k === 'bars' ? ' title="Exactly this many on this path; reset to share the curve\'s count with the other paths"' : ''}>${d.label}</label><input type=range min=${d.min} max=${d.max} step=${d.step}><output></output><button class=reset title="${d.k === 'bars' ? 'Share the curve\'s count' : 'Inherit'}">↺</button>`;
+    el.innerHTML = `<label${TITLES[d.k] ? ` title="${TITLES[d.k]}"` : ''}>${d.label}</label><input type=range min=${d.min} max=${d.max} step=${d.step}><output></output><button class=reset title="${d.k === 'bars' ? 'Share the curve\'s count' : d.k === 'gap' ? 'The curve\'s gap, or none: then Width sizes the bars' : 'Inherit'}">↺</button>`;
     const input = el.querySelector('input'), out = el.querySelector('output');
     const sync = () => {
-      const own = cp()[d.k]; let v = own ?? d.def();
+      const own = cp()[d.k], gapped = (cp().gap ?? S.curve.gap) != null; let v = own ?? d.def();
       if (d.k === 'bars' && v == null) { const bs = curveBars(); v = bs.filter(b => b.path === S.cur).length || 1; }
       el.classList.toggle('inherited', own == null);
-      input.value = v; input.style.setProperty('--p', ((v - d.min) / (d.max - d.min) * 100) + '%');
-      out.textContent = d.int ? (own == null ? v + '*' : v) : (+v).toFixed(3);
+      if (d.k === 'width') input.disabled = gapped;
+      const at = v ?? d.min;
+      input.value = at; input.style.setProperty('--p', ((at - d.min) / (d.max - d.min) * 100) + '%');
+      out.textContent = d.k === 'width' && gapped ? 'gap' : v == null ? 'off' : d.int ? (own == null ? v + '*' : v) : (+v).toFixed(d.k === 'gap' ? 2 : 3);
     };
+    // The gap decides whether Width applies, so its row follows
+    const after = () => { if (d.k === 'gap') syncFields(); else sync(); };
     input.addEventListener('pointerdown', snapshot);
-    input.oninput = () => { const v = d.int ? Math.round(+input.value) : +input.value; targets().forEach(p => { p[d.k] = v; }); sync(); refreshCount(); drawUI(); status(); };
+    input.oninput = () => { const v = d.int ? Math.round(+input.value) : +input.value; targets().forEach(p => { p[d.k] = v; }); after(); refreshCount(); drawUI(); status(); };
     input.onchange = commit;
-    el.querySelector('.reset').onclick = () => { snapshot(); targets().forEach(p => { p[d.k] = null; }); sync(); refreshCount(); commit(); drawUI(); };
+    el.querySelector('.reset').onclick = () => { snapshot(); targets().forEach(p => { p[d.k] = null; }); after(); refreshCount(); commit(); drawUI(); };
     s.appendChild(el); ROWS.push(sync); sync();
   }
   const pchips = document.createElement('div'); pchips.className = 'chips'; pchips.style.marginTop = '6px';
@@ -2423,14 +2441,14 @@ function payload() {
     for (const k of ['points', 'tension', 'occlude', 'flip', 'upright']) delete c[k];
     c.bars = isNum(S.curve.bars) ? S.curve.bars : undefined;
     c.fit = S.curve.fit === 'stretch' ? 'stretch' : undefined;
-    c.height = S.curve.height; c.width = S.curve.width;
+    c.height = S.curve.height; c.width = S.curve.width; c.gap = S.curve.gap;
     const names = new Set(S.occ.filter(o => o.pts.length >= 2).map(o => o.name));
     c.occluder = S.occ.filter(o => o.pts.length >= 2).map(o => prune({name: o.name, shape: o.shape === 'closed' ? 'closed' : undefined, points: o.pts.map(p => [r4(p.x), r4(p.y)])}));
     if (!c.occluder.length) delete c.occluder;
     c.path = drawn.map(P => prune({
       points: P.pts.map(p => { const v = [r4(p.x), r4(p.y), Math.round(p.s * 100) / 100]; if (p.a != null) v.push(Math.round(p.a)); return v; }),
       tension: P.pts.some(p => p.t) ? P.pts.map(p => Math.round((p.t || 0) * 100) / 100) : undefined,
-      bars: P.bars ?? undefined, height: P.height ?? undefined, width: P.width ?? undefined,
+      bars: P.bars ?? undefined, height: P.height ?? undefined, width: P.width ?? undefined, gap: P.gap ?? undefined,
       upright: P.up || undefined, flip: P.fl || undefined,
       cut_by: P.cut === null ? undefined : P.cut.filter(n => names.has(n)),
       colors: P.pal ? P.pal.map(denormStop) : undefined,

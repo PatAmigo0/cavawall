@@ -82,6 +82,11 @@ impl Span {
     fn at(&self, t: f32) -> [f32; 2] {
         [0, 1].map(|i| fma(fma(fma(self.a[i], t, self.b[i]), t, self.c[i]), t, self.d[i]))
     }
+
+    /// The derivative in `t`: which way the path runs here
+    fn tangent(&self, t: f32) -> [f32; 2] {
+        [0, 1].map(|i| fma(fma(3.0 * self.a[i], t, 2.0 * self.b[i]), t, self.c[i]))
+    }
 }
 
 /// `a` to `b` in degrees by `t`, the short way round
@@ -89,35 +94,46 @@ fn lerp_degrees(a: f32, b: f32, t: f32) -> f32 {
     fma((b - a + 180.0).rem_euclid(360.0) - 180.0, t, a)
 }
 
+/// One step along the densified spline
+#[derive(Clone, Copy)]
+struct Step {
+    pos: [f32; 2],
+    /// The spline's own direction, NDC and unnormalised; zero where a corner
+    /// stops it
+    tangent: [f32; 2],
+    scale: f32,
+    /// An angle override and how much of it holds: all of it between two
+    /// points that both set one, fading out toward a point that sets none
+    angle: Option<(f32, f32)>,
+}
+
 /// Dense polyline along the spline, with the per-point scale carried through
 ///
 /// Endpoints are duplicated, not wrapped: an open curve, so wrapping would
-/// bend its ends toward each other across the screen
-fn densify(controls: &[Control], per_segment: usize) -> Vec<([f32; 2], f32, Option<f32>)> {
+/// bend its ends toward each other across the screen. Every span ends on a
+/// step of its own, so no chord crosses from one span into the next
+fn densify(controls: &[Control], per_segment: usize) -> Vec<Step> {
     let n = controls.len();
-    let mut out = Vec::with_capacity((n - 1) * per_segment + 1);
+    let mut out = Vec::with_capacity((n - 1) * (per_segment + 1));
     for i in 0..n - 1 {
         let (c1, c2) = (controls[i], controls[i + 1]);
         let span = Span::new(
             [controls[i.saturating_sub(1)].to_ndc(), c1.to_ndc(), c2.to_ndc(), controls[(i + 2).min(n - 1)].to_ndc()],
             [c1.tension, c2.tension],
         );
-        for step in 0..per_segment {
+        for step in 0..=per_segment {
             let t = step as f32 / per_segment as f32;
-            // An override on either end wins over the tangent for this whole
-            // segment, blending toward the other end. A segment with neither
-            // carries None and is left to the path
+            // Overrides on both ends blend into each other; one alone fades
+            // into the path toward the other end
             let angle = match (c1.angle, c2.angle) {
                 (None, None) => None,
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (Some(a), Some(b)) => Some(lerp_degrees(a, b, t)),
+                (Some(a), None) => Some((a, 1.0 - t)),
+                (None, Some(b)) => Some((b, t)),
+                (Some(a), Some(b)) => Some((lerp_degrees(a, b, t), 1.0)),
             };
-            out.push((span.at(t), lerp(c1.scale, c2.scale, t), angle));
+            out.push(Step { pos: span.at(t), tangent: span.tangent(t), scale: lerp(c1.scale, c2.scale, t), angle });
         }
     }
-    let last = controls[n - 1];
-    out.push((last.to_ndc(), last.scale, last.angle));
     out
 }
 
@@ -128,7 +144,7 @@ fn densify(controls: &[Control], per_segment: usize) -> Vec<([f32; 2], f32, Opti
 /// in NDC and unevenly on screen. Built once so `build` can weigh a path
 /// before sampling it
 struct Arc {
-    dense: Vec<([f32; 2], f32, Option<f32>)>,
+    dense: Vec<Step>,
     acc: Vec<f32>,
     total: f32,
 }
@@ -139,7 +155,7 @@ fn arc(controls: &[Control], aspect: f32) -> Arc {
     let mut total = 0.0f32;
     acc.push(0.0f32);
     for w in dense.windows(2) {
-        let (a, b) = (w[0].0, w[1].0);
+        let (a, b) = (w[0].pos, w[1].pos);
         let dx = (b[0] - a[0]) * aspect;
         total += fma(dx, dx, (b[1] - a[1]).powi(2)).sqrt();
         acc.push(total);
@@ -187,33 +203,42 @@ fn sample_arc(a: &Arc, count: usize, flip: bool, upright: bool, aspect: f32) -> 
         }
         let seg = (acc[cursor + 1] - acc[cursor]).max(f32::EPSILON);
         let t = ((target - acc[cursor]) / seg).clamp(0.0, 1.0);
-        let (a, sa, aa) = dense[cursor];
-        let (b, sb, _) = dense[cursor + 1];
-        let pos = [lerp(a[0], b[0], t), lerp(a[1], b[1], t)];
-
-        // Tangent from the segment, normal perpendicular to it. Degenerate
-        // segments fall back to straight up rather than producing NaN.
-        // Into the pixel frame before taking the perpendicular
-        let (dx, dy) = ((b[0] - a[0]) * aspect, b[1] - a[1]);
-        let len = fma(dx, dx, dy * dy).sqrt();
-        // Direction first, THEN flip, applied uniformly - an angle override
-        // included
-        let mut normal = if let Some(deg) = aa {
-            // Degrees clockwise from up, so 0 is [0,1] and 90 is [1,0].
-            deg.to_radians().sin_cos().into()
-        } else if upright || len <= f32::EPSILON {
-            // Straight rectangles rising from the path rather than leaning
-            // with it
-            [0.0, 1.0]
-        } else {
-            [-dy / len, dx / len]
+        let (a, b) = (dense[cursor], dense[cursor + 1]);
+        let pos = [lerp(a.pos[0], b.pos[0], t), lerp(a.pos[1], b.pos[1], t)];
+        // Straight rectangles rising from the path, or leaning with it
+        let natural = if upright { [0.0, 1.0] } else { path_normal(a, b, t, aspect) };
+        let angle = match (a.angle, b.angle) {
+            (Some((x, wa)), Some((y, wb))) => Some((lerp_degrees(x, y, t), lerp(wa, wb, t))),
+            // Only where two spans join, which no bar lands on
+            (one, other) => one.or(other),
         };
+        // Direction first, THEN flip, applied uniformly - an angle override
+        // included. Degrees clockwise from up, so 0 is [0,1] and 90 is [1,0]
+        let mut normal = angle.map_or(natural, |(deg, w)| {
+            lerp_degrees(natural[0].atan2(natural[1]).to_degrees(), deg, w).to_radians().sin_cos().into()
+        });
         if flip {
             normal = [-normal[0], -normal[1]];
         }
-        out.push((Sample { pos, normal }, lerp(sa, sb, t)));
+        out.push((Sample { pos, normal }, lerp(a.scale, b.scale, t)));
     }
     out
+}
+
+/// The normal the path gives at `t` between two steps, in the y-up pixel frame
+///
+/// From the spline's tangent, which turns smoothly along a span where its
+/// chords turn in jumps. The chord stands in where a corner stops the
+/// tangent, and straight up where even that has no length
+fn path_normal(a: Step, b: Step, t: f32, aspect: f32) -> [f32; 2] {
+    let normal = |v: [f32; 2]| {
+        let (dx, dy) = (v[0] * aspect, v[1]);
+        let len = fma(dx, dx, dy * dy).sqrt();
+        (len > f32::EPSILON).then(|| [-dy / len, dx / len])
+    };
+    normal([lerp(a.tangent[0], b.tangent[0], t), lerp(a.tangent[1], b.tangent[1], t)])
+        .or_else(|| normal([b.pos[0] - a.pos[0], b.pos[1] - a.pos[1]]))
+        .unwrap_or([0.0, 1.0])
 }
 
 /// One stretch of path, resolved from config into what the sampler needs
@@ -226,6 +251,9 @@ pub struct PathSpec {
     /// per-point scale
     pub reach: f32,
     pub width: f32,
+    /// Space between neighbouring bars, a fraction of a bar; set, it sizes
+    /// the bars from their spacing and `width` is not read
+    pub gap: Option<f32>,
     pub flip: bool,
     pub upright: bool,
     /// The occluders that cut this path, one bit each
@@ -262,6 +290,7 @@ impl PathSpec {
             // NDC spans 2.0, so a fraction of the output is twice that
             reach: path.height.or(curve.height).unwrap_or(0.18).clamp(0.0, 1.0) * 2.0,
             width: path.width.or(curve.width).unwrap_or(0.006).clamp(0.0, 1.0) * 2.0,
+            gap: path.gap.or(curve.gap).filter(|g| g.is_finite()).map(|g| g.clamp(0.0, 10.0)),
             flip: path.flip.or(curve.flip).unwrap_or(false),
             upright: path.upright.or(curve.upright).unwrap_or(false),
             mask,
@@ -510,12 +539,15 @@ pub fn build_into(out: &mut Vec<Bar>, paths: &[PathSpec], count: u32, aspect: f3
     );
     out.reserve(count as usize);
     for ((spec, a), n) in usable.iter().zip(&arcs).zip(counts) {
+        // With a gap, a bar is its share of the path less that much of
+        // itself; the arc is measured in NDC heights, a width in NDC widths
+        let width = spec.gap.map_or(spec.width, |g| a.total / n.max(1) as f32 / aspect / (1.0 + g));
         let bars = sample_arc(a, n as usize, spec.flip, spec.upright, aspect);
         out.extend(bars.into_iter().map(|(s, scale)| Bar {
             pos: s.pos,
             normal: s.normal,
             reach: spec.reach * scale,
-            width: spec.width * scale,
+            width: width * scale,
             mask: spec.mask,
             palette: spec.palette,
         }));
@@ -985,6 +1017,54 @@ mod tests {
         assert!(resample(&plain, 8, false, false, 1.0).iter().all(|(s, _)| s.normal[0] < 0.95));
     }
 
+    /// Clockwise from up, as an override is written
+    fn degrees(s: &Sample) -> f32 {
+        s.normal[0].atan2(s.normal[1]).to_degrees()
+    }
+
+    /// Many bars on a three-point arch turn by a little more or less each,
+    /// never several the same way and then a jump, as bars on one chord did
+    #[test]
+    fn normals_turn_with_the_spline_not_in_steps() {
+        let arch = [Control::at(0.1, 0.6), Control::at(0.5, 0.3), Control::at(0.9, 0.6)];
+        let angles: Vec<f32> = resample(&arch, 100, false, false, 16.0 / 9.0).iter().map(|(s, _)| degrees(s)).collect();
+        assert!(angles[99] - angles[0] > 40.0, "the arch turns its bars: {} to {}", angles[0], angles[99]);
+        let turns: Vec<f32> = angles.windows(2).map(|w| w[1] - w[0]).collect();
+        let kink = turns.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(kink < 1.5, "a bar turns {kink} degrees more than the one before it");
+    }
+
+    /// An angle on one end of a stretch fades into the path's own normal by
+    /// the other end, rather than holding to it and snapping back there
+    #[test]
+    fn a_one_sided_angle_fades_into_the_path() {
+        let flat = [Control { angle: Some(90.0), ..Control::at(0.0, 0.5) }, Control::at(0.5, 0.5), Control::at(1.0, 0.5)];
+        let angles: Vec<f32> = resample(&flat, 64, false, false, 1.0).iter().map(|(s, _)| degrees(s)).collect();
+        assert!(angles[0] > 80.0, "the first bar takes the override: {}", angles[0]);
+        assert!(angles[32..].iter().all(|a| a.abs() < 1e-3), "past the next point, the path's own: {:?}", &angles[32..]);
+        let jump = angles.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(jump < 10.0, "no bar turns {jump} degrees from the last");
+    }
+
+    /// A gap sizes the bars from how far apart they sit, a fraction of a bar
+    /// between each, as `[bars] gap` does along a row
+    #[test]
+    fn a_gap_sizes_bars_from_their_spacing() {
+        let across = PathSpec {
+            controls: Box::new([Control::at(0.0, 0.5), Control::at(1.0, 0.5)]),
+            width: 0.01,
+            gap: Some(0.5),
+            ..PathSpec::default()
+        };
+        // Ten slots across the full width, 2.0 of NDC: each bar is a slot
+        // less half a bar
+        for b in build(std::slice::from_ref(&across), 10, 16.0 / 9.0, Fit::STRETCH) {
+            assert!((b.width - 2.0 / 10.0 / 1.5).abs() < 1e-4, "width {}", b.width);
+        }
+        let set = PathSpec { gap: None, ..across };
+        assert!(build(&[set], 10, 16.0 / 9.0, Fit::STRETCH).iter().all(|b| (b.width - 0.01).abs() < 1e-6), "no gap, the width as set");
+    }
+
     /// A bar standing straight up from the middle of the screen occupies the
     /// upper half and nothing else - that is the whole point of shrinking the
     /// surface to it
@@ -1317,7 +1397,7 @@ mod tests {
     #[test]
     fn corners_join_by_straight_lines() {
         let off_chord = |controls: &[Control]| {
-            densify(controls, 16).iter().any(|(p, _, _)| {
+            densify(controls, 16).iter().map(|s| s.pos).any(|p| {
                 controls.windows(2).all(|w| {
                     let (a, b) = (w[0].to_ndc(), w[1].to_ndc());
                     ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])).abs() > 1e-4

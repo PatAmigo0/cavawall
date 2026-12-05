@@ -184,8 +184,8 @@ impl WallpaperConfig {
 #             each falls back to [bars] in config.toml
 #   circle    bars, diameter, inner_radius, inner_alpha, outer_alpha, and
 #             anchor with margin_x/margin_y, or position = [x, y]
-#   curve     bars, height, width, fit, [[curve.occluder]] shapes, and one
-#             [[curve.path]] per stretch. A path's own bars is exactly its
+#   curve     bars, height, width or gap, fit, [[curve.occluder]] shapes, and
+#             one [[curve.path]] per stretch. A path's own bars is exactly its
 #             count; the paths without one share curve.bars by length. A path
 #             names what hides it in cut_by and can carry its own colors.
 #             Its points run in the order drawn, the first bar at the first;
@@ -370,6 +370,9 @@ pub struct CurveConfig {
     /// Bar width as a fraction of the output width, before the per-point
     /// scale is applied
     pub width: Option<f32>,
+    /// Space between neighbouring bars as a fraction of a bar, as `[bars]
+    /// gap`; set, it sizes the bars from their spacing and `width` is not read
+    pub gap: Option<f32>,
     /// Flip which side of the path the bars grow toward
     pub flip: Option<bool>,
     /// Keep bars vertical instead of turning them onto the path's normal.
@@ -428,6 +431,7 @@ pub struct PathConfig {
     pub colors: Option<Palette>,
     pub height: Option<f32>,
     pub width: Option<f32>,
+    pub gap: Option<f32>,
     pub flip: Option<bool>,
     pub upright: Option<bool>,
     /// This path's own silhouette; absent falls back to the curve's
@@ -524,6 +528,7 @@ impl CurveConfig {
                 colors: None,
                 height: self.height,
                 width: self.width,
+                gap: self.gap,
                 flip: self.flip,
                 upright: self.upright,
                 // The shorthand is one path; its silhouette is the curve's

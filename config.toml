@@ -153,13 +153,17 @@ gap = 0.1
 # # of the output height, and how wide it is as a fraction of the width.
 # height = 0.17
 # width = 0.006
+# # Or space between neighbouring bars as a fraction of a bar, as [bars] gap:
+# # set, it sizes the bars from how far apart they sit and width is not read.
+# # gap = 0.3
 # # Keep bars vertical instead of turning them onto the path's normal.
 # upright = true
 # # Grow toward the other side of the path.
 # flip = false
 # # Control points: [x, y] normalised, optionally a third value scaling the
 # # bars there - which is what makes a distant stretch carry shorter, thinner
-# # ones - and a fourth overriding the angle in degrees clockwise from up.
+# # ones - and a fourth overriding the angle in degrees clockwise from up,
+# # which fades into the path's own toward a neighbour that sets none.
 # # They run in the order written, the first bar at the first point, so a
 # # path can turn back on itself.
 # points = [[0.53, 0.41, 1.0], [0.62, 0.33, 0.8], [0.99, 0.41, 0.6]]

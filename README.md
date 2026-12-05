@@ -298,6 +298,7 @@ per-wallpaper settings to `wallpapers/<key>.toml` beside it. The annotated
 | `bars.reveal`, `bars.reveal_pulse`, `bars.reveal_dir` | x-ray amount, follow the beat, where picked pictures are kept |
 | `circle.*` | size, hole, alpha ramp, anchor and margins, or `position` |
 | `curve.path`, `curve.occluder` | paths, and the named shapes that hide them (`cut_by`); a path's own `bars` is exact, the rest share `curve.bars`; `tension` per point turns a corner |
+| `curve.height`, `curve.width`, `curve.gap` | a full bar's reach and width as fractions of the output, or a `gap`, a fraction of a bar as in `bars.gap`, that sizes bars from their spacing; each also per path |
 | `colors.*` | gradient stops, base to tip; a wallpaper's own `colors`, or a curve path's, replaces them there |
 | `disabled` | in a wallpaper's file: no bars, no cava while it is on screen (`cavawall disable`) |
 | `scheme.colors`, `scheme.bars` | follow the live palette, and the shell's bar count |
