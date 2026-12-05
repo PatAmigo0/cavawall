@@ -117,6 +117,30 @@ const wirePic = picture(480, 320, (x, y) => mix([150, 150, 150], [30, 30, 30], M
   check('a budget stops the search early', !lw.grow(target, 50));
 }
 
+// A trace trained on the edge under its anchor keeps to that edge where a
+// brighter one runs beside it or stands on it, and still follows one that
+// strengthens along the way, if less tightly
+{
+  const along = (pic, train) => {
+    const lw = new lib.Livewire(pic), W = pic.W, x0 = 12, x1 = 468;
+    if (train) lw.train(lw.levelOf([lw.index(x0, ridge(x0))]));
+    lw.start(x0, ridge(x0));
+    const target = lw.index(x1, ridge(x1));
+    lw.grow(target, Infinity);
+    const route = lw.route(target).map(v => ({x: v % W, y: Math.floor(v / W)}));
+    const line = Array.from({length: 4561}, (_, i) => ({x: x0 + i / 10, y: ridge(x0 + i / 10)}));
+    return route.map(q => Math.sqrt(Math.min(...line.map(c => (c.x - q.x) ** 2 + (c.y - q.y) ** 2))));
+  };
+  const shore = picture(480, 320, (x, y) => y < ridge(x) ? mix([120, 125, 110], [80, 90, 70], cover(y - ridge(x))) : mix([80, 90, 70], [210, 215, 230], cover(y - ridge(x) - 12)));
+  const trees = picture(480, 320, (x, y) => (x % 30) < 4 && y > ridge(x) - 26 && y < ridge(x) + 2 ? [25, 30, 25] : mix([200, 190, 170], [60, 70, 50], cover(y - ridge(x))));
+  const rising = picture(480, 320, (x, y) => mix(mix([60, 70, 50], [200, 190, 170], 0.25 + 0.75 * x / 480), [60, 70, 50], cover(y - ridge(x))));
+  for (const [name, pic, worst] of [['a brighter shoreline below', shore, 2], ['trees standing on it', trees, 3], ['an edge strengthening fourfold', rising, 3]]) {
+    const err = along(pic, true);
+    check(`a trained trace keeps to its ridge past ${name}`, mean(err) < 1.5 && max(err) < worst, `mean ${mean(err).toFixed(2)} max ${max(err).toFixed(2)} px`);
+  }
+  check('untrained, the brighter shoreline takes the route', mean(along(shore, false)) > 5);
+}
+
 // Simplifying keeps the spline within eps of the detail it replaces
 {
   const pts = Array.from({length: 600}, (_, x) => ({x, y: 100 + 40 * Math.sin(x / 50)}));

@@ -546,15 +546,35 @@ class Livewire {
     this.W = W; this.H = F.H; this.g = gradField(F);
     this.dist = new Int32Array(n); this.mark = new Uint32Array(n); this.dir = new Uint8Array(n);
     this.off = DX.map((dx, d) => DY[d] * W + dx);
-    // A straight step costs 1 on the strongest edge and 65 on flat picture, a
-    // diagonal one 1.41 times that; the ring outnumbers the dearest step
-    this.step = new Int32Array(512);
-    for (let i = 0; i < 256; i++) {
-      const u = 1 - i / 255, c = 64 * (0.02 + u * u);
-      this.step[i] = Math.max(1, Math.round(c)); this.step[256 + i] = Math.max(1, Math.round(c * Math.SQRT2));
-    }
+    this.step = new Int32Array(512); this.tol = 32; this.train(null);
     this.head = new Int32Array(128); this.nv = new Int32Array(1 << 15); this.nn = new Int32Array(1 << 15);
     this.gen = 0; this.seed = -1; this.at = 0; this.count = 0; this.top = 0; this.free = -1;
+  }
+  // A step's cost by the edge strength it lands on: 1 at best and 65 on flat
+  // picture, a diagonal step 1.41 times that; the ring outnumbers the dearest.
+  // Untrained, the stronger the cheaper. Trained on the level of the edge
+  // being followed, weaker costs more as before, but past tol above it
+  // stronger costs more too, so a brighter shoreline or tree beside the
+  // traced ridge stops pulling the route over. From the next start
+  train(level) {
+    const top = level == null ? 0 : Math.min(255, level + this.tol), over = Math.max(1, 255 - top);
+    for (let i = 0; i < 256; i++) {
+      const u = level == null ? 1 - i / 255 : i < level ? (level - i) / level : Math.max(0, i - top) / over, c = 64 * (0.02 + u * u);
+      this.step[i] = Math.max(1, Math.round(c)); this.step[256 + i] = Math.max(1, Math.round(c * Math.SQRT2));
+    }
+    this.level = level;
+  }
+  // The strength of the edge these pixels lie on: the median of each one's
+  // strongest neighbour, or null where that is no edge at all
+  levelOf(pixels) {
+    const g = this.g, W = this.W, peaks = [];
+    for (const v of pixels) {
+      if (v < W + 1 || v >= g.length - W - 1) continue;
+      peaks.push(Math.max(g[v - W - 1], g[v - W], g[v - W + 1], g[v - 1], g[v], g[v + 1], g[v + W - 1], g[v + W], g[v + W + 1]));
+    }
+    if (!peaks.length) return null;
+    const mid = peaks.sort((a, b) => a - b)[peaks.length >> 1];
+    return mid >= 48 ? mid : null;
   }
   // The pixel at (x, y), kept off the border
   index(x, y) { return Math.min(this.H - 2, Math.max(1, Math.round(y))) * this.W + Math.min(this.W - 2, Math.max(1, Math.round(x))); }
@@ -2287,8 +2307,10 @@ function traceTarget(p) {
   return liveWire().index(ex, ey);
 }
 function beginTrace(head) {
-  const L = activeList(), [x, y] = toField(L[head ? 0 : L.length - 1]);
-  liveWire().start(x, y);
+  const L = activeList(), [x, y] = toField(L[head ? 0 : L.length - 1]), lw = liveWire();
+  // The edge under the anchor is the one to follow, until a fixed stretch says more
+  lw.train(lw.levelOf([lw.index(x, y)]));
+  lw.start(x, y);
   S.trace = {list: L, head, route: null, to: -1};
   status(); requestPaint();
 }
@@ -2339,6 +2361,8 @@ function traceCommit(p) {
   if (T.head) L.unshift(...add.reverse()); else L.push(...add);
   S.sel = T.head ? 0 : L.length - 1;
   commit(); drawUI();
+  // The stretch just fixed is what the edge looks like now
+  lw.train(lw.levelOf(route) ?? lw.level);
   lw.start(to % F.W, Math.floor(to / F.W)); T.route = null; T.to = -1;
 }
 // Backspace mid-trace takes back the last stretch and carries on from there
