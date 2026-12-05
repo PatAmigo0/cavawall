@@ -9,6 +9,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::os::fd::IntoRawFd as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -30,9 +31,11 @@ pub fn dir() -> PathBuf {
     if let Some(d) = std::env::var_os("CAVAWALL_LOG_DIR") {
         return PathBuf::from(d);
     }
+    // With no home, the runtime dir: private to the user, where /tmp is not
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("cavawall")
 }
@@ -74,7 +77,8 @@ pub fn init() {
     if fs::metadata(&path).is_ok_and(|m| m.len() > ROTATE_AT) {
         let _ = fs::rename(&path, dir.join("cavawall.log.1"));
     }
-    if let Ok(f) = OpenOptions::new().create(true).append(true).open(&path) {
+    // Never through a symlink: in a shared directory one could aim the log anywhere
+    if let Ok(f) = OpenOptions::new().create(true).append(true).custom_flags(libc::O_NOFOLLOW).open(&path) {
         FD.store(f.into_raw_fd(), Ordering::Relaxed);
     }
     std::panic::set_hook(Box::new(|info| {
@@ -86,10 +90,13 @@ pub fn init() {
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "unknown".to_owned());
         let msg = format!("panic{place}: {what}");
+        // First: an abort in what follows must not replace the message
+        PANICKED.store(true, Ordering::Relaxed);
         say(&msg);
         exited(&msg);
         crate::notify::send(crate::app_config::NotifyEvent::Crash, &format!("crashed: {what}. `cavawall log` has the details"));
-        PANICKED.store(true, Ordering::Relaxed);
+        // Said already, so the next start does not say it again
+        exited(&format!("{msg} {REPORTED}"));
     }));
     for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGABRT] {
         // SAFETY: the handler does only async-signal-safe work
@@ -111,19 +118,36 @@ pub fn say(msg: &str) {
 /// Why this instance stopped, for `cavawall log last-exit`. Overwrites
 pub fn exited(reason: &str) {
     let line = format!("{} pid {}: {reason}\n", now(), std::process::id());
-    let _ = fs::write(last_exit_path(), line);
+    write_last_exit(&line);
 }
 
-/// How the previous instance ended, if that was a crash: a crash cannot
-/// report itself, so the next start does
+fn write_last_exit(text: &str) {
+    use std::io::Write as _;
+    let file = OpenOptions::new().write(true).create(true).truncate(true).custom_flags(libc::O_NOFOLLOW).open(last_exit_path());
+    if let Ok(mut f) = file {
+        let _ = f.write_all(text.as_bytes());
+    }
+}
+
+/// Marks a last-exit line whose crash was reported already
+const REPORTED: &str = "(reported)";
+
+/// Whether a last-exit line records a crash: the signal handler's bare
+/// `crashed:` line, or a reason after the time and pid that is a panic
+fn is_crash(line: &str) -> bool {
+    line.starts_with("crashed:") || line.split_once(": ").is_some_and(|(_, reason)| reason.starts_with("panic"))
+}
+
+/// How the previous instance ended, if that was a crash nobody reported: a
+/// native crash cannot report itself, so the next start does
 pub fn previous_crash() -> Option<String> {
     let text = fs::read_to_string(last_exit_path()).ok()?;
     let line = text.trim();
-    if line.ends_with("(reported)") || !(line.contains("crashed:") || line.contains("panic")) {
+    if line.ends_with(REPORTED) || !is_crash(line) {
         return None;
     }
     // Once: a reload or the next start must not report it again
-    let _ = fs::write(last_exit_path(), format!("{line} (reported)\n"));
+    write_last_exit(&format!("{line} {REPORTED}\n"));
     Some(line.to_owned())
 }
 
@@ -159,7 +183,7 @@ extern "C" fn on_fatal_signal(sig: libc::c_int) {
         if let Some(p) = LAST_EXIT.get().filter(|_| !after_panic) {
             let n = p.len().min(path.len() - 1);
             path[..n].copy_from_slice(&p[..n]);
-            let f = libc::open(path.as_ptr().cast(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644);
+            let f = libc::open(path.as_ptr().cast(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW, 0o644);
             if f >= 0 {
                 libc::write(f, msg.as_ptr().cast(), msg.len());
                 libc::close(f);
@@ -207,4 +231,18 @@ macro_rules! say {
 #[macro_export]
 macro_rules! fatal {
     ($($arg:tt)*) => { $crate::log::fatal(&format!($($arg)*)) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a crash's own line counts, not a message that names a panic
+    #[test]
+    fn crashes_are_told_by_how_the_reason_starts() {
+        assert!(is_crash("crashed: SIGSEGV (invalid memory access)"), "the signal handler's bare line");
+        assert!(is_crash("2026-12-05 21:00:00 pid 12: panic at src/a.rs:1: boom"));
+        assert!(!is_crash("2026-12-05 21:00:00 pid 12: cannot read /walls/panic.toml: No such file"));
+        assert!(!is_crash("2026-12-05 21:00:00 pid 12: stopped: SIGTERM or SIGINT"));
+    }
 }
