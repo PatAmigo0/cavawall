@@ -82,9 +82,28 @@ fn first_line(text: &str) -> Option<PathBuf> {
     Some(expand(line))
 }
 
+/// A tool's output, or None if it fails or outlasts `LIMIT`: this runs on
+/// the visualiser's own loop, which a hung tool would stall
 fn run(program: &str, args: &[String]) -> Option<String> {
-    let out = Command::new(program).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    use std::io::Read as _;
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+    let mut child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut out = Vec::new();
+                child.stdout.take()?.read_to_end(&mut out).ok()?;
+                return status.success().then(|| String::from_utf8_lossy(&out).into_owned());
+            }
+            Ok(None) if start.elapsed() < LIMIT => std::thread::sleep(std::time::Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 /// The current wallpaper, if the source can say
@@ -130,6 +149,14 @@ pub fn parse_waypaper(ini: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_that_hangs_is_given_up_on() {
+        let start = std::time::Instant::now();
+        assert_eq!(run("sleep", &["10".to_owned()]), None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(4), "the limit holds");
+        assert_eq!(run("echo", &["/w/a.png".to_owned()]).as_deref(), Some("/w/a.png\n"));
+    }
 
     #[test]
     fn swww_names_the_image() {
