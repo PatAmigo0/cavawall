@@ -43,6 +43,9 @@ namespace {
         int                         socket = -1, frames = -1;
         wl_event_source*            socketSource = nullptr;
         wl_event_source*            framesSource = nullptr;
+        // A refusal queued for after the frame; an unload must cancel it, or
+        // the loop would call into the unmapped plugin
+        wl_event_source*            idleSource = nullptr;
         const uint8_t*              shm          = nullptr;
         size_t                      shmSize      = 0;
         cava::SSetup                setup        = {};
@@ -71,8 +74,6 @@ namespace {
     wl_event_source*    g_listenSource = nullptr;
     std::string         g_path;
     SClient             g_client;
-    // Counts connections, so a close queued for one never reaches the next
-    uintptr_t           g_generation = 0;
     // GL objects of a client that left, deleted on the next draw
     std::vector<GLuint> g_deadPrograms, g_deadBuffers, g_deadTextures, g_deadVaos;
     CHyprSignalListener g_render;
@@ -195,6 +196,8 @@ namespace {
             wl_event_source_remove(c.framesSource);
         if (c.socketSource)
             wl_event_source_remove(c.socketSource);
+        if (c.idleSource)
+            wl_event_source_remove(c.idleSource);
         if (c.frames >= 0)
             close(c.frames);
         if (c.socket >= 0)
@@ -202,6 +205,27 @@ namespace {
         if (c.shm)
             munmap(const_cast<uint8_t*>(c.shm), c.shmSize);
         c = SClient{};
+    }
+
+    // Why the client is turned down once the frame being drawn is done
+    std::string g_refusing;
+
+    // Turn the client down after this frame: a close mid-frame would damage
+    // and remove event sources inside Hyprland's render
+    void refuseSoon(std::string why) {
+        auto& c = g_client;
+        if (c.idleSource || c.socket < 0)
+            return;
+        g_refusing    = std::move(why);
+        c.idleSource = wl_event_loop_add_idle(
+            g_pCompositor->m_wlEventLoop,
+            [](void*) {
+                // libwayland removes this source once the call returns, so
+                // the disconnect in refuse must not remove it again
+                g_client.idleSource = nullptr;
+                refuse(g_refusing);
+            },
+            nullptr);
     }
 
     int onFrame(int fd, uint32_t mask, void*) {
@@ -414,14 +438,7 @@ namespace {
             return true;
         retire();
         c.built = true; // a setup that does not build is not tried every frame
-        // Not mid-frame: the close damages and removes event sources
-        wl_event_loop_add_idle(
-            g_pCompositor->m_wlEventLoop,
-            [](void* generation) {
-                if (reinterpret_cast<uintptr_t>(generation) == g_generation && g_client.socket >= 0)
-                    refuse("the scene did not build: " + g_buildError);
-            },
-            reinterpret_cast<void*>(g_generation)); // NOLINT(performance-no-int-to-ptr): a number, never dereferenced
+        refuseSoon("the scene did not build: " + g_buildError);
         return false;
     }
 
@@ -442,12 +459,20 @@ namespace {
     void drawBars(const PHLMONITOR& m, const CRegion& frameDamage) {
         auto&       c = g_client;
         const auto& s = c.setup;
+        // Placed as if upright: a rotated or flipped monitor goes back to
+        // cavawall's own surface, which Hyprland turns itself
+        if (m->m_transform != WL_OUTPUT_TRANSFORM_NORMAL) {
+            refuseSoon("the monitor is rotated or flipped, which the plugin does not draw yet");
+            return;
+        }
         if (!ready())
             return;
 
         // The framebuffer is the monitor in pixels, row 0 at the top
         const auto px = [&](double v) { return int(std::lround(v * m->m_scale)); };
         const int  x = px(s.x), y = px(s.y), w = px(s.x + s.w) - x, h = px(s.y + s.h) - y;
+        if (w <= 0 || h <= 0)
+            return;
         // Only the frame's damage is redrawn: bars drawn past it would land on
         // what stays from the last frame, windows above them included
         c.clips.clear();
@@ -495,7 +520,8 @@ namespace {
             glScissor(r[0], r[1], r[2], r[3]);
             glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, s.heights.bars);
         }
-        for (size_t i = 0; i < c.textures.size(); i++) {
+        // Backwards, so a unit named twice gets back what it had first
+        for (size_t i = c.textures.size(); i-- > 0;) {
             glActiveTexture(GL_TEXTURE0 + c.textureDescs[i].unit);
             glBindTexture(GL_TEXTURE_2D, prevTex[i]);
         }
@@ -538,8 +564,7 @@ namespace {
     };
 
     // Why a mapped setup cannot be drawn, or empty when it can
-    std::string refusal(int memfd) {
-        const auto& s = g_client.setup;
+    std::string refusal(int memfd, const cava::SSetup& s) {
         if (s.version != cava::VERSION)
             return std::format("protocol version {}, this plugin speaks {}", s.version, cava::VERSION);
         // A read past the end of memory that shrank under the mapping is a SIGBUS in the compositor
@@ -560,6 +585,8 @@ namespace {
         }
         damage();
         retire();
+        // The old box is damaged; nothing damages by the new one until it is checked
+        c.monitor.clear();
         if (c.framesSource)
             wl_event_source_remove(c.framesSource);
         c.framesSource = nullptr;
@@ -568,7 +595,8 @@ namespace {
         if (c.shm)
             munmap(const_cast<uint8_t*>(c.shm), c.shmSize);
         c.shm = nullptr;
-        std::memcpy(&c.setup, msg + 1, sizeof(cava::SSetup));
+        cava::SSetup next = {};
+        std::memcpy(&next, msg + 1, sizeof next);
         struct stat st    = {};
         const bool  sized = fstat(fds[0], &st) == 0 && st.st_size > 0;
         const void* map   = sized ? mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, fds[0], 0) : MAP_FAILED;
@@ -587,18 +615,28 @@ namespace {
         else if (flags < 0 || fcntl(c.frames, F_SETFL, flags | O_NONBLOCK) < 0)
             why = "the frame descriptor cannot be made non-blocking";
         else
-            why = refusal(fds[0]);
+            why = refusal(fds[0], next);
         close(fds[0]);
         if (!why.empty()) {
             refuse(why);
             return;
         }
-        const auto& s = c.setup;
-        const auto  copy = [](const auto* from, uint32_t n, auto& into) { into.assign(from, from + n); };
+        c.setup         = next;
+        const auto& s   = c.setup;
+        const auto copy = [](const auto* from, uint32_t n, auto& into) {
+            if (n)
+                into.assign(from, from + n);
+            else
+                into.clear();
+        };
         copy(at<cava::SUniform>(s.uniformsAt, s.uniforms), s.uniforms, c.uniformDescs);
         copy(at<cava::SBuffer>(s.buffersAt, s.buffers), s.buffers, c.bufferDescs);
         copy(at<cava::STexture>(s.texturesAt, s.textures), s.textures, c.textureDescs);
-        c.monitor      = text(s.monitor);
+        c.monitor = text(s.monitor);
+        if (const auto m = target(); m && m->m_transform != WL_OUTPUT_TRANSFORM_NORMAL) {
+            refuse("the monitor is rotated or flipped, which the plugin does not draw yet");
+            return;
+        }
         c.hidden       = false;
         c.framesSource = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, c.frames, WL_EVENT_READABLE, onFrame, nullptr);
         damage();
@@ -610,7 +648,8 @@ namespace {
             return 0;
         }
         uint8_t       buf[512];
-        char          control[CMSG_SPACE(sizeof(int) * 8)] = {};
+        // Aligned as the headers inside it must be
+        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int) * 8)] = {};
         iovec         iov = {.iov_base = buf, .iov_len = sizeof buf};
         msghdr        msg = {};
         msg.msg_iov        = &iov;
@@ -625,10 +664,23 @@ namespace {
             return 0;
         }
         std::vector<int> fds;
-        for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
-            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
-                for (size_t i = 0; i < (c->cmsg_len - CMSG_LEN(0)) / sizeof(int); i++)
-                    fds.push_back(reinterpret_cast<int*>(CMSG_DATA(c))[i]);
+        for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+            if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS || c->cmsg_len < CMSG_LEN(0))
+                continue;
+            for (size_t i = 0; i < (c->cmsg_len - CMSG_LEN(0)) / sizeof(int); i++) {
+                int got = -1;
+                std::memcpy(&got, CMSG_DATA(c) + (i * sizeof(int)), sizeof got);
+                fds.push_back(got);
+            }
+        }
+        // Longer than a message holds, or with more descriptors than fit: a
+        // client that sends that is not one to keep
+        if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
+            for (const int f : fds)
+                close(f);
+            refuse("a message too long, or carrying too many descriptors");
+            return 0;
+        }
         if (buf[0] == cava::MSG_SETUP) {
             onSetup(buf, n, fds);
             return 0;
@@ -649,7 +701,6 @@ namespace {
         // One cavawall at a time: a new one replaces the old
         if (g_client.socket >= 0)
             disconnect();
-        g_generation++;
         g_client.socket       = client;
         g_client.socketSource = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, client, WL_EVENT_READABLE, onClient, nullptr);
         return 0;
