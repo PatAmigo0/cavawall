@@ -28,9 +28,9 @@
 
 #include "protocol.hpp"
 
-inline HANDLE PHANDLE = nullptr;
-
 namespace {
+    HANDLE PHANDLE = nullptr;
+
     struct SClient {
         int                   socket = -1, frames = -1;
         wl_event_source*      socketSource = nullptr;
@@ -264,9 +264,8 @@ namespace {
     }
 
     void sweep() {
-        if (!g_deadPrograms.empty())
-            for (auto p : g_deadPrograms)
-                glDeleteProgram(p);
+        for (const GLuint p : g_deadPrograms)
+            glDeleteProgram(p);
         if (!g_deadBuffers.empty())
             glDeleteBuffers(g_deadBuffers.size(), g_deadBuffers.data());
         if (!g_deadTextures.empty())
@@ -295,7 +294,7 @@ namespace {
                         if (reinterpret_cast<uintptr_t>(generation) == g_generation && g_client.socket >= 0)
                             disconnect();
                     },
-                    reinterpret_cast<void*>(g_generation));
+                    reinterpret_cast<void*>(g_generation)); // NOLINT(performance-no-int-to-ptr): a number, never dereferenced
                 return;
             }
         }
@@ -373,32 +372,32 @@ namespace {
 
     class CCavaPass : public IPassElement {
       public:
-        CCavaPass(PHLMONITOR m) : m_monitor(m) {}
-        virtual ~CCavaPass() = default;
+        explicit CCavaPass(const PHLMONITOR& m) : m_monitor(m) {}
+        ~CCavaPass() override = default;
 
-        virtual std::vector<UP<IPassElement>> draw(Render::CRenderContext&) override {
+        std::vector<UP<IPassElement>> draw(Render::CRenderContext&) override {
             sweep();
             if (const auto m = m_monitor.lock())
                 drawBars(m);
             return {};
         }
-        virtual bool needsLiveBlur(Render::CRenderContext&) override {
+        bool needsLiveBlur(Render::CRenderContext&) override {
             return false;
         }
-        virtual bool needsPrecomputeBlur(Render::CRenderContext&) override {
+        bool needsPrecomputeBlur(Render::CRenderContext&) override {
             return false;
         }
-        virtual std::optional<CBox> boundingBox(Render::CRenderContext&) override {
+        std::optional<CBox> boundingBox(Render::CRenderContext&) override {
             const auto m = m_monitor.lock();
             if (!m)
                 return std::nullopt;
             const auto& s = g_client.setup;
             return CBox{double(s.x), double(s.y), double(s.w), double(s.h)};
         }
-        virtual const char* passName() override {
+        const char* passName() override {
             return "CCavaPass";
         }
-        virtual ePassElementType type() override {
+        ePassElementType type() override {
             return EK_CUSTOM;
         }
 
@@ -409,7 +408,7 @@ namespace {
     void onSetup(const uint8_t* msg, size_t len, const std::vector<int>& fds) {
         auto& c = g_client;
         if (len < 1 + sizeof(cava::SSetup) || fds.size() < 2) {
-            for (int fd : fds)
+            for (const int fd : fds)
                 close(fd);
             return;
         }
@@ -453,7 +452,7 @@ namespace {
         }
         uint8_t       buf[512];
         char          control[CMSG_SPACE(sizeof(int) * 8)] = {};
-        iovec         iov = {buf, sizeof buf};
+        iovec         iov = {.iov_base = buf, .iov_len = sizeof buf};
         msghdr        msg = {};
         msg.msg_iov        = &iov;
         msg.msg_iovlen     = 1;
@@ -476,7 +475,7 @@ namespace {
                 damage();
                 break;
             default:
-                for (int f : fds)
+                for (const int f : fds)
                     close(f);
         }
         return 0;
@@ -496,6 +495,7 @@ namespace {
     }
 }
 
+// NOLINTNEXTLINE(modernize-use-string-view): the signature Hyprland loads
 APICALL EXPORT std::string PLUGIN_API_VERSION() {
     return HYPRLAND_API_VERSION;
 }
@@ -526,7 +526,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         Render::IHyprRenderer::addPassElement(e.context->get(), makeUnique<CCavaPass>(e.monitor));
     });
 
-    return {"cavawall", "Draws cavawall's bars inside the compositor's own frame", "cavawall", "0.1"};
+    return {.name = "cavawall", .description = "Draws cavawall's bars inside the compositor's own frame", .author = "cavawall", .version = "0.1"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {

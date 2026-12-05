@@ -237,6 +237,7 @@ the nested compositor by its own PID, never by name.
 cargo clippy --release --all-targets   # must be silent
 cargo test --release
 node scripts/check-tune.mjs            # after touching tune.html
+make -C hyprland lint                  # after touching the plugin; must be silent
 ```
 
 Tests cover what the GPU cannot: placement maths, damage rects, the occluder
