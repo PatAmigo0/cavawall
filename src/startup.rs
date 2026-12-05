@@ -91,8 +91,6 @@ fn bind_shell(conn: &Connection) -> (GlobalList, EventQueue<AppState>, Composito
     }
 }
 
-/// Config path when no `--config` was given. The inherited path is now built
-/// only once the preferred one is ruled out, not unconditionally
 /// Give each curve still living in config.toml its own file.
 ///
 /// Writes only what is missing, so it is a no-op once done and safe to repeat.
@@ -155,14 +153,24 @@ fn usable_palette(palette: Option<&Palette>, what: &str) -> Option<Vec<ConfigCol
     (!stops.is_empty()).then_some(stops)
 }
 
+/// The daemon's arguments: none, or `--config <path>`. None is the default
+/// config
+fn config_arg(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<PathBuf>, &'static str> {
+    match (args.next(), args.next(), args.next()) {
+        (None, _, _) => Ok(None),
+        (Some(flag), Some(path), None) if flag == "--config" => {
+            if path.is_empty() { Err("--config was given an empty path") } else { Ok(Some(PathBuf::from(path))) }
+        }
+        _ => Err("--config takes one path"),
+    }
+}
+
 pub(crate) fn run() {
     dispatch();
-    let mut args = env::args_os().skip(1);
-    let config_filename = match (args.next(), args.next(), args.next()) {
-        (Some(flag), Some(path), None) if flag == "--config" => PathBuf::from(path),
-        (None, _, _) => default_config_path(),
-        _ => {
-            say!("--config takes one path");
+    let config_filename = match config_arg(env::args_os().skip(1)) {
+        Ok(path) => path.unwrap_or_else(default_config_path),
+        Err(e) => {
+            say!("{e}");
             exit(2);
         }
     };
@@ -1139,4 +1147,22 @@ pub(crate) fn run() {
     // SAFETY: malloc_trim only walks glibc's own free lists
     unsafe { libc::malloc_trim(0) };
     simple_window.run(event_queue, sources)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(words: &[&str]) -> impl Iterator<Item = std::ffi::OsString> {
+        words.iter().map(std::ffi::OsString::from).collect::<Vec<_>>().into_iter()
+    }
+
+    #[test]
+    fn an_empty_config_path_is_refused_by_name() {
+        assert_eq!(config_arg(args(&[])), Ok(None), "the default config");
+        assert_eq!(config_arg(args(&["--config", "/c.toml"])), Ok(Some(PathBuf::from("/c.toml"))));
+        assert_eq!(config_arg(args(&["--config", ""])), Err("--config was given an empty path"));
+        assert_eq!(config_arg(args(&["--config"])), Err("--config takes one path"));
+        assert_eq!(config_arg(args(&["--config", "a", "b"])), Err("--config takes one path"));
+    }
 }

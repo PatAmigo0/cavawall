@@ -23,9 +23,11 @@
 # connecting to it would take it from the session's
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
-bin=${CAVAWALL_BIN:-$here/../target/release/cavawall}
-bin=$(realpath "$bin")
-cfg=$(realpath "$1"); shift
+[ $# -ge 1 ] || { echo "usage: $0 <config.toml> [command...]" >&2; exit 2; }
+want=${CAVAWALL_BIN:-$here/../target/release/cavawall}
+bin=$(realpath -e -- "$want") || { echo "test-instance: no binary at $want" >&2; exit 1; }
+cfg=$(realpath -e -- "$1") || { echo "test-instance: no config at $1" >&2; exit 1; }
+shift
 RT=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/cavawall-test.XXXXXX")
 chmod 700 "$RT"
 mkfifo "$RT/pcm"
