@@ -215,6 +215,19 @@ the frame clock's deadline.
   That is safe only because `gradient_buffer()` uploads a lone configured stop
   twice; do not "optimise" that duplication away.
 
+## The Hyprland plugin
+
+**`hyprland/` draws the bars inside Hyprland's frame when it is loaded, and
+cavawall then presents nothing** (`src/plugin.rs`, `hyprland/README.md`).
+Every shader must compile as GLSL ES 3.20 too: `plugin::es_source` swaps
+the version, wraps a vertex `main` to flip Y and maps `SURFACE_PX` (never
+read `gl_FragCoord` directly). After touching a shader or the scene, test
+in a nested Hyprland, never the session's: `Hyprland -c <empty file>` opens
+one in a window (0.57 reads configs as Lua), `hyprctl -i <sig> plugin load`
+loads the plugin there, and a test instance run with that instance's
+`WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE` draws through it. Kill
+the nested compositor by its own PID, never by name.
+
 ## Before calling it done
 
 ```bash

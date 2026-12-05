@@ -1,0 +1,10 @@
+[repository]
+name = "cavawall"
+authors = ["cavawall"]
+commit_pins = []
+
+[cavawall]
+description = "Draws cavawall's bars inside Hyprland's own frame"
+authors = ["cavawall"]
+output = "hyprland/cavawall.so"
+build = ["make -C hyprland all"]

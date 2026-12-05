@@ -51,6 +51,10 @@ background_color = { hex = "#000000", alpha = 0.0 }
 # buffer, so a long silence costs next to nothing. The first sound after it
 # waits for that moment.
 # sleep_timer = 5
+# On Hyprland with cavawall's plugin loaded (hyprland/, `hyprpm add` this
+# repository), the compositor draws the bars in its own frame and cavawall
+# draws nothing itself. false keeps cavawall's own surface
+# plugin = true
 
 [bars]
 amount = 76

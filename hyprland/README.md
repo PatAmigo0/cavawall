@@ -1,8 +1,12 @@
 # cavawall Hyprland plugin
 
-| Build | Load |
+| Install | Or by hand |
 |---|---|
-| `make` (needs Hyprland's headers: `hyprpm update`) | `hyprctl plugin load $PWD/cavawall.so` |
+| `hyprpm add <this repository>`, `hyprpm enable cavawall` | `make`, then `hyprctl plugin load $PWD/cavawall.so` |
+
+cavawall finds the plugin by its socket when it starts, and draws on its own
+surface when there is none or the plugin goes away (`general.plugin = false`
+keeps the surface regardless). `cavawall status` says which: `presenter`.
 
 On Hyprland, cavawall can hand its drawing to this plugin. cavawall keeps
 capture, analysis and placement; the plugin runs the program cavawall sends
@@ -22,20 +26,27 @@ replaces the old; closing the socket clears the bars.
 - Shaders are GLSL ES 3.20. Attribute 0 is the unit quad
   `[0,1, 1,1, 0,0, 1,0]` and attribute 1 one normalised u16 height per
   instance, as cavawall's own shaders read them.
-- The framebuffer's row 0 is the top: a vertex shader multiplies
-  `gl_Position.y` by the `FlipY` uniform the plugin sets.
-- The region is in monitor pixels from the top left.
+- The framebuffer's row 0 is the top and its pixels are the monitor's: a
+  vertex shader multiplies `gl_Position.y` by `FlipY`, and a fragment shader
+  maps `gl_FragCoord` back onto the surface with `FragMap`
+  (`plugin::es_source` adds both).
+- The region is in logical pixels from the monitor's top left; the plugin
+  draws it at the monitor's scale.
 
 ## State
 
 - [x] Plugin: socket, shared memory, frame wakeups, damage, a pass element
   drawing any program, GL state saved and restored. Verified in a nested
   Hyprland with a test driver.
-- [ ] cavawall: a backend that describes its GL setup (uniforms, storage
-  buffers, textures) instead of uploading it, so the same values reach the
-  GL path or the plugin.
-- [ ] cavawall: no EGL and no layer surface when the plugin answers;
-  GLES variants of the bar, circle and curve shaders; the curve occluder
-  mask rasterised on the CPU (the GL path XORs with `glLogicOp`, which GLES
-  lacks).
-- [ ] Monitor transforms other than normal; hyprpm manifest.
+- [x] cavawall: hands the plugin its program as GLSL ES and its GL state
+  read back after every change (`plugin::Scene::capture`): uniforms,
+  storage buffers, the occluder mask and reveal textures. Bars, circle and
+  curve verified in a nested Hyprland; cavawall's own CPU there fell from
+  about 16 to 3 ms/s.
+- [x] hyprpm manifest.
+- [ ] No EGL at all in plugin mode, for Mesa's memory: the surface and its
+  context are still built, unshown, so they can take over. Needs the setup
+  described without GL, and the curve mask rasterised on the CPU (the GL
+  path XORs with `glLogicOp`, which GLES lacks).
+- [ ] Monitor transforms other than normal; pausing capture while the
+  plugin's monitor is off.
