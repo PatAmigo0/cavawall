@@ -232,6 +232,27 @@ loads the plugin there, and a test instance run with that instance's
 draws through it, switching over when the plugin loads. Kill
 the nested compositor by its own PID, never by name.
 
+- **The plugin runs inside the compositor**: every event source it adds,
+  the idle one for a deferred refusal included, is removed on disconnect,
+  or an unload leaves Hyprland calling into unmapped code. GL state it
+  touches goes back through `SSavedState`, and `make -C hyprland lint` must
+  be silent.
+- **A setup is checked before any of it is used**, as a local, and a
+  refusal reaches cavawall as `MSG_REFUSED`: Hyprland's own log is off by
+  default.
+- **Monitors come and go, and turn**: `hyprctl -i <sig> output create
+  headless` and `output remove <name>` test hotplug nested; a Lua rule with
+  `transform = 1` tests a rotated monitor, which the plugin refuses.
+
+## The surface's alpha
+
+**Compositors read the surface as premultiplied**: colour blends with
+`SRC_ALPHA, ONE_MINUS_SRC_ALPHA` and alpha with `ONE, ONE_MINUS_SRC_ALPHA`
+(`BlendFuncSeparate`), and the clear colour is premultiplied. One
+`BlendFunc` for both squares the alpha and lets the wallpaper through too
+far. A white bar at 0.5 over grey 128, read off a nested screenshot, must
+come out about 191, not 223.
+
 ## Before calling it done
 
 ```bash
