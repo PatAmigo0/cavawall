@@ -60,7 +60,9 @@ main{position:relative;min-height:0;min-width:0}
   radial-gradient(circle at 50% 50%,#17171e,var(--ink0) 70%)}
 .view{position:absolute;inset:0;display:grid;place-items:center;transform-origin:0 0}
 .view canvas{grid-area:1/1;max-width:100%;max-height:100%;display:block}
-#ui{cursor:crosshair;touch-action:none}
+/* The editing overlay covers the stage at screen resolution, so points and
+   lines keep their size at any zoom */
+#ui{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:crosshair;touch-action:none}
 body[data-figure=bars] #ui,body[data-figure=circle] #ui{cursor:default}
 .tools{position:absolute;top:12px;left:12px;display:flex;gap:6px;align-items:center;background:#15151bdd;
   backdrop-filter:blur(8px);border:1px solid var(--line);border-radius:10px;padding:5px}
@@ -183,10 +185,12 @@ footer #status{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 </header>
 <main>
   <section class=stage id=stage>
-    <div class=view id=view><canvas id=base></canvas><canvas id=fx></canvas><canvas id=ui></canvas></div>
+    <div class=view id=view><canvas id=base></canvas><canvas id=fx></canvas></div>
+    <canvas id=ui></canvas>
     <div class=tools>
-      <button class="btn icon tool curve-only" id=toolSelect title="Add and move points (V)" aria-pressed=true>✚</button>
-      <button class="btn icon tool curve-only" id=toolPaint title="Paint a stroke (P)" aria-pressed=false>✎</button>
+      <button class="btn icon tool curve-only" id=toolSelect title="Pen: click adds a point, drag moves one (V)" aria-pressed=true>✚</button>
+      <button class="btn icon tool curve-only" id=toolPaint title="Paint a stroke from either end (P)" aria-pressed=false>✎</button>
+      <button class="btn icon tool curve-only" id=toolMag title="Magnetic: each click traces the image's edge from the last one (M)" aria-pressed=false>∿</button>
       <button class="btn icon tool curve-only" id=toolOcc title="Edit the selected occluder (O)" aria-pressed=false>◭</button>
       <span class="sep curve-only"></span>
       <button class="btn icon" id=undo title="Undo (Ctrl Z)">↶</button>
@@ -196,7 +200,7 @@ footer #status{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
       <span class=zoom id=zoomv>100%</span>
       <button class="btn icon" id=play title="Animate the preview (Space)" aria-pressed=true>❚❚</button>
       <span class=sep></span>
-      <button class="btn icon" id=viewBtn title="View" aria-expanded=false>◐</button>
+      <button class="btn small" id=viewBtn title="Point size, line width, grab radius, dimming" aria-expanded=false>View</button>
       <button class="btn icon" id=keysBtn title="Keys (?)" aria-expanded=false>?</button>
     </div>
     <div class="card glass curve-only" id=layersCard></div>
@@ -240,6 +244,365 @@ const RENDER = {path_height: 0.18, path_width: 0.006, circle_diameter: 520, inne
 const PATH_COLOURS = ['#ff5c5c', '#ffb14a', '#f7e36b', '#7fe0a0', '#5cc8ff', '#b28dff', '#ff7ad9', '#a0e0e0'];
 const OCC_COLOURS = ['#30d5c8', '#8ab4f8', '#f28b82', '#fdd663', '#81c995', '#c58af9', '#78d9ec', '#fcad70'];
 
+// ---------------------------------------------------------------- curves and edges
+// Maths over plain numbers and typed arrays, no page state:
+// scripts/check-tune.mjs runs this section on its own
+
+// Degrees into -180..180, and a blend the short way round, as curve.rs does
+function wrapDeg(a) { return a - 360 * Math.floor((a + 180) / 360); }
+function lerpDeg(a, b, t) { return a + wrapDeg(b - a) * t; }
+
+// Segment i of the spline through pts ({x, y, t} in pixels) as Horner
+// coefficients [ax, bx, cx, dx, ay, by, cy, dy]: Hermite through points i and
+// i + 1, the Catmull-Rom tangents scaled by 1 - tension at each end
+function spanOf(pts, i, o) {
+  const n = pts.length, a = pts[Math.max(0, i - 1)], b = pts[i], c = pts[i + 1], d = pts[Math.min(n - 1, i + 2)];
+  const k1 = 0.5 * (1 - (b.t || 0)), k2 = 0.5 * (1 - (c.t || 0));
+  let m1 = k1 * (c.x - a.x), m2 = k2 * (d.x - b.x), ch = c.x - b.x;
+  o[0] = m1 + m2 - 2 * ch; o[1] = 3 * ch - 2 * m1 - m2; o[2] = m1; o[3] = b.x;
+  m1 = k1 * (c.y - a.y); m2 = k2 * (d.y - b.y); ch = c.y - b.y;
+  o[4] = m1 + m2 - 2 * ch; o[5] = 3 * ch - 2 * m1 - m2; o[6] = m1; o[7] = b.y;
+  return o;
+}
+function spanX(o, t) { return ((o[0] * t + o[1]) * t + o[2]) * t + o[3]; }
+function spanY(o, t) { return ((o[4] * t + o[5]) * t + o[6]) * t + o[7]; }
+
+// Ramer-Douglas-Peucker: the indices to keep so every dropped point lies
+// within eps of the polyline through them
+function rdpIdx(pts, eps) {
+  const n = pts.length;
+  if (n < 3) return pts.map((_, i) => i);
+  const keep = new Uint8Array(n), stack = [0, n - 1];
+  keep[0] = keep[n - 1] = 1;
+  while (stack.length) {
+    const b = stack.pop(), a = stack.pop();
+    if (b - a < 2) continue;
+    const A = pts[a], B = pts[b], dx = B.x - A.x, dy = B.y - A.y, L = Math.hypot(dx, dy);
+    let worst = -1, wd = eps;
+    for (let i = a + 1; i < b; i++) {
+      const C = pts[i], d = L > 1e-9 ? Math.abs(dy * (C.x - A.x) - dx * (C.y - A.y)) / L : Math.hypot(C.x - A.x, C.y - A.y);
+      if (d > wd) { wd = d; worst = i; }
+    }
+    if (worst >= 0) { keep[worst] = 1; stack.push(a, worst, worst, b); }
+  }
+  const out = [];
+  for (let i = 0; i < n; i++) if (keep[i]) out.push(i);
+  return out;
+}
+// The fewest of pts to keep so the spline through them stays within eps of
+// all of them: a coarse RDP pick, then a point back wherever the curve strays
+function fitSpline(pts, eps) {
+  let keep = rdpIdx(pts, eps * 4);
+  const o = new Float64Array(8), SUB = 12, xs = new Float64Array(SUB + 1), ys = new Float64Array(SUB + 1);
+  for (let round = 0; round < 16; round++) {
+    const ctrl = keep.map(i => pts[i]), extra = [];
+    for (let j = 0; j + 1 < keep.length; j++) {
+      const a = keep[j], b = keep[j + 1];
+      if (b - a < 2) continue;
+      spanOf(ctrl, j, o);
+      for (let k = 0; k <= SUB; k++) { xs[k] = spanX(o, k / SUB); ys[k] = spanY(o, k / SUB); }
+      let worst = -1, wd = eps * eps;
+      for (let i = a + 1; i < b; i++) { const d = dist2ToPolyline(pts[i].x, pts[i].y, xs, ys); if (d > wd) { wd = d; worst = i; } }
+      if (worst >= 0) extra.push(worst);
+    }
+    if (!extra.length) break;
+    keep = keep.concat(extra).sort((x, y) => x - y);
+  }
+  return keep;
+}
+function dist2ToPolyline(x, y, xs, ys) {
+  let best = Infinity;
+  for (let k = 0; k + 1 < xs.length; k++) {
+    const ax = xs[k], ay = ys[k], dx = xs[k + 1] - ax, dy = ys[k + 1] - ay, l2 = dx * dx + dy * dy;
+    const u = l2 > 0 ? Math.min(1, Math.max(0, ((x - ax) * dx + (y - ay) * dy) / l2)) : 0;
+    const ex = ax + dx * u - x, ey = ay + dy * u - y, d = ex * ex + ey * ey;
+    if (d < best) best = d;
+  }
+  return best;
+}
+// Binomial smoothing; the ends stay put unless the line is a loop
+function smoothPts(pts, passes, closed) {
+  const n = pts.length;
+  let a = pts.map(q => ({x: q.x, y: q.y}));
+  if (n < 3) return a;
+  for (let k = 0; k < passes; k++) {
+    const b = a.map(q => ({x: q.x, y: q.y}));
+    for (let i = closed ? 0 : 1; i < (closed ? n : n - 1); i++) {
+      const p = a[(i + n - 1) % n], q = a[(i + 1) % n];
+      b[i].x = (p.x + 2 * a[i].x + q.x) / 4; b[i].y = (p.y + 2 * a[i].y + q.y) / 4;
+    }
+    a = b;
+  }
+  return a;
+}
+
+// The image at (x, y), bilinear, as luminance and two colour-opponent
+// channels into o[at..at + 2]. F is {W, H, px}, px its RGBA bytes
+function sampleOpp(F, x, y, o, at) {
+  const W = F.W, d = F.px;
+  x = Math.min(Math.max(x, 0), W - 1.001); y = Math.min(Math.max(y, 0), F.H - 1.001);
+  const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0;
+  const i = (y0 * W + x0) << 2, j = i + (W << 2);
+  const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+  const r = d[i] * w00 + d[i + 4] * w10 + d[j] * w01 + d[j + 4] * w11;
+  const g = d[i + 1] * w00 + d[i + 5] * w10 + d[j + 1] * w01 + d[j + 5] * w11;
+  const b = d[i + 2] * w00 + d[i + 6] * w10 + d[j + 2] * w01 + d[j + 6] * w11;
+  o[at] = 0.299 * r + 0.587 * g + 0.114 * b; o[at + 1] = r - g; o[at + 2] = 0.5 * (r + g) - b;
+}
+// Samples about every 2 px along a polyline, or around it when closed, each
+// with its place along it: from u when given per point, else by length
+function resample(pts, closed, u) {
+  const n = pts.length;
+  if (n < 2) return null;
+  const m = closed ? n + 1 : n, acc = new Float64Array(m);
+  for (let i = 1; i < m; i++) { const a = pts[i - 1], b = pts[i % n]; acc[i] = acc[i - 1] + Math.hypot(b.x - a.x, b.y - a.y); }
+  const total = acc[m - 1];
+  if (!(total > 2)) return null;
+  const gap = Math.max(2, total / 3000), N = closed ? Math.max(3, Math.round(total / gap)) : Math.max(2, Math.round(total / gap) + 1);
+  const X = new Float32Array(N), Y = new Float32Array(N), U = new Float32Array(N);
+  let seg = 0;
+  for (let j = 0; j < N; j++) {
+    const s = closed ? total * j / N : total * j / (N - 1);
+    while (seg < m - 2 && acc[seg + 1] < s) seg++;
+    const a = pts[seg], b = pts[(seg + 1) % n], L = acc[seg + 1] - acc[seg], t = L > 0 ? Math.min(1, Math.max(0, (s - acc[seg]) / L)) : 0;
+    X[j] = a.x + (b.x - a.x) * t; Y[j] = a.y + (b.y - a.y) * t;
+    U[j] = !u ? s / total : seg === n - 1 ? u[seg] : u[seg] + (u[seg + 1] - u[seg]) * t;
+  }
+  return {X, Y, U, N, step: total / (closed ? N : N - 1)};
+}
+// The cheapest run of states through N steps. State s is offset s >> 1 with
+// edge polarity s & 1; a step costs that polarity's unary, lam per pixel of
+// shift and sig for a change of polarity, and shifts at most K. start >= 0
+// pins the first state and brings the last back next to it
+function viterbi(N, S, up, um, lam, sig, K, start) {
+  const T = 2 * S, back = new Uint16Array(N * T);
+  let prev = new Float64Array(T), cur = new Float64Array(T);
+  for (let s = 0; s < T; s++) prev[s] = start < 0 || s === start ? (s & 1 ? um : up)[s >> 1] : Infinity;
+  for (let i = 1; i < N; i++) {
+    const row = i * S;
+    for (let k = 0; k < S; k++) {
+      const lo = Math.max(0, k - K), hi = Math.min(S - 1, k + K);
+      for (let p = 0; p < 2; p++) {
+        let best = Infinity, arg = 0;
+        for (let k2 = lo; k2 <= hi; k2++) {
+          const step = lam * Math.abs(k - k2), same = prev[2 * k2 + p] + step, flip = prev[2 * k2 + 1 - p] + step + sig;
+          if (same < best) { best = same; arg = 2 * k2 + p; }
+          if (flip < best) { best = flip; arg = 2 * k2 + 1 - p; }
+        }
+        const s = 2 * k + p;
+        cur[s] = best + (p ? um : up)[row + k]; back[i * T + s] = arg;
+      }
+    }
+    const t = prev; prev = cur; cur = t;
+  }
+  let s = 0, best = Infinity;
+  for (let q = 0; q < T; q++) {
+    let v = prev[q];
+    if (start >= 0) {
+      const dk = Math.abs((q >> 1) - (start >> 1));
+      if (dk > K) continue;
+      v += lam * dk + ((q & 1) !== (start & 1) ? sig : 0);
+    }
+    if (v < best) { best = v; s = q; }
+  }
+  const out = new Int32Array(N);
+  for (let i = N - 1; i >= 0; i--) { out[i] = s; s = back[i * T + s]; }
+  return out;
+}
+// One pass of the snap: each sample's profile across its normal, scored as
+// edge strength of either polarity, then the Viterbi path through them
+function snapPass(F, pts, closed, R, lam, u) {
+  const g = resample(pts, closed, u);
+  if (!g) return null;
+  const {X, Y, U, N, step} = g, S = 2 * R + 1, T = S + 2;
+  // Normals off a tangent taken across a few samples, so a hand-drawn wobble
+  // does not swing them
+  const NX = new Float32Array(N), NY = new Float32Array(N), w = Math.max(1, Math.min(8, Math.round(R / (2 * step))));
+  for (let i = 0; i < N; i++) {
+    const a = closed ? (i - w + N) % N : Math.max(0, i - w), b = closed ? (i + w) % N : Math.min(N - 1, i + w);
+    const tx = X[b] - X[a], ty = Y[b] - Y[a], l = Math.hypot(tx, ty);
+    if (l > 1e-9) { NX[i] = -ty / l; NY[i] = tx / l; } else { NX[i] = i ? NX[i - 1] : 0; NY[i] = i ? NY[i - 1] : 1; }
+  }
+  const prof = new Float32Array(N * T * 3);
+  for (let i = 0; i < N; i++) for (let k = 0; k < T; k++) sampleOpp(F, X[i] + (k - R - 1) * NX[i], Y[i] + (k - R - 1) * NY[i], prof, (i * T + k) * 3);
+  // Strength across the normal at each offset, and its luminance part, whose
+  // sign tells which side is brighter
+  const M = new Float32Array(N * S), DL = new Float32Array(N * S), peaks = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    for (let k = 0; k < S; k++) {
+      const a = (i * T + k) * 3, b = a + 6;
+      const dl = (prof[b] - prof[a]) / 2, da = (prof[b + 1] - prof[a + 1]) / 2, db = (prof[b + 2] - prof[a + 2]) / 2;
+      const m = Math.sqrt(dl * dl + 0.5 * (da * da + db * db));
+      M[i * S + k] = m; DL[i * S + k] = dl;
+      if (m > peaks[i]) peaks[i] = m;
+    }
+  }
+  // Scored against the typical peak along the line, so stiffness means the
+  // same on a faint picture as on a sharp one
+  const scale = Float32Array.from(peaks).sort()[N >> 1];
+  if (!(scale > 3)) return null;
+  const UP = new Float32Array(N * S), UM = new Float32Array(N * S);
+  for (let i = 0; i < N; i++) for (let k = 0; k < S; k++) {
+    const j = i * S + k, prior = 0.1 * ((k - R) / R) ** 2;
+    UP[j] = prior - Math.min((M[j] + DL[j]) / (2 * scale), 2);
+    UM[j] = prior - Math.min((M[j] - DL[j]) / (2 * scale), 2);
+  }
+  const K = Math.max(1, Math.round(step)), SIG = 0.8;
+  let st = viterbi(N, S, UP, UM, lam, SIG, K, -1);
+  if (closed) {
+    // Again from the far side of the loop, pinned to what the first run found
+    // there, so the seam lands where the answer is already known
+    const a = N >> 1, rot = A => { const B = new Float32Array(A.length); B.set(A.subarray(a * S)); B.set(A.subarray(0, a * S), (N - a) * S); return B; };
+    const s2 = viterbi(N, S, rot(UP), rot(UM), lam, SIG, K, st[a]);
+    st = new Int32Array(N);
+    for (let i = 0; i < N; i++) st[(i + a) % N] = s2[i];
+  }
+  const out = new Array(N);
+  for (let i = 0; i < N; i++) {
+    const k = st[i] >> 1, sign = st[i] & 1 ? -1 : 1, r = kk => M[i * S + kk] + sign * DL[i * S + kk];
+    let off = k - R;
+    if (k > 0 && k < S - 1) {
+      const a = r(k - 1), b = r(k), c = r(k + 1), den = a - 2 * b + c;
+      if (den < -1e-6) off += Math.min(0.5, Math.max(-0.5, 0.5 * (a - c) / den));
+    }
+    out[i] = {x: X[i] + off * NX[i], y: Y[i] + off * NY[i], u: U[i]};
+  }
+  return out;
+}
+// Pull a line onto the image's own edge: every sample may slide along its
+// normal by up to R pixels, and the offsets chosen sit on the strongest edge,
+// bend least and keep to one side of it. A second, narrower pass runs on the
+// first one's normals. [{x, y, u}], u the place along pts, or null when no
+// edge is near
+function snapPolyline(F, pts, closed, R, lam) {
+  let line = pts, u = null;
+  for (const r of [R, Math.max(2, Math.round(R / 4))]) {
+    const out = snapPass(F, line, closed, r, lam, u);
+    if (!out) return null;
+    line = smoothPts(out, 2, closed); u = out.map(q => q.u);
+  }
+  return line.map((q, i) => ({x: q.x, y: q.y, u: u[i]}));
+}
+
+// Edge strength per pixel, 0..255 of the strongest edges in the picture:
+// Sobel on luminance and the colour-opponent channels, colour at half weight
+function gradField(F) {
+  if (F.grad) return F.grad;
+  const {W, H, px} = F, n = W * H, m = new Float32Array(n), row = W << 2;
+  let top = 0;
+  for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+    const i = (y * W + x) << 2, a = i - row, b = i + row;
+    const rx = px[a + 4] + 2 * px[i + 4] + px[b + 4] - px[a - 4] - 2 * px[i - 4] - px[b - 4];
+    const gx = px[a + 5] + 2 * px[i + 5] + px[b + 5] - px[a - 3] - 2 * px[i - 3] - px[b - 3];
+    const bx = px[a + 6] + 2 * px[i + 6] + px[b + 6] - px[a - 2] - 2 * px[i - 2] - px[b - 2];
+    const ry = px[b - 4] + 2 * px[b] + px[b + 4] - px[a - 4] - 2 * px[a] - px[a + 4];
+    const gy = px[b - 3] + 2 * px[b + 1] + px[b + 5] - px[a - 3] - 2 * px[a + 1] - px[a + 5];
+    const by = px[b - 2] + 2 * px[b + 2] + px[b + 6] - px[a - 2] - 2 * px[a + 2] - px[a + 6];
+    const lx = 0.299 * rx + 0.587 * gx + 0.114 * bx, ly = 0.299 * ry + 0.587 * gy + 0.114 * by;
+    const ax = rx - gx, ay = ry - gy, cx = 0.5 * (rx + gx) - bx, cy = 0.5 * (ry + gy) - by;
+    const v = Math.sqrt(lx * lx + ly * ly + 0.5 * (ax * ax + ay * ay + cx * cx + cy * cy));
+    m[y * W + x] = v;
+    if (v > top) top = v;
+  }
+  // 255 is the 99.9th percentile: only the very strongest edges saturate,
+  // and the rest keep the peak that marks an edge's middle
+  const hist = new Uint32Array(1024), k = 1023 / (top || 1);
+  for (let i = 0; i < n; i++) hist[(m[i] * k) | 0]++;
+  let seen = 0, q = top;
+  for (let bin = 0; bin < 1024; bin++) { seen += hist[bin]; if (seen >= n * 0.999) { q = (bin + 1) / k; break; } }
+  const g = new Uint8Array(n), s = 255 / Math.max(q, 1e-6);
+  for (let i = 0; i < n; i++) g[i] = Math.min(255, m[i] * s + 0.5);
+  F.grad = g;
+  return g;
+}
+// The strongest edge pixel within r of (x, y), nearer winning between
+// equals; (x, y) itself when nothing there is an edge
+function edgeNearF(F, x, y, r) {
+  const g = gradField(F), W = F.W, H = F.H;
+  let best = 48, bx = x, by = y;
+  for (let yy = Math.max(0, Math.round(y - r)); yy <= Math.min(H - 1, Math.round(y + r)); yy++) {
+    for (let xx = Math.max(0, Math.round(x - r)); xx <= Math.min(W - 1, Math.round(x + r)); xx++) {
+      const d = Math.hypot(xx - x, yy - y);
+      if (d > r) continue;
+      const v = g[yy * W + xx] - 24 * d / r;
+      if (v > best) { best = v; bx = xx; by = yy; }
+    }
+  }
+  return [bx, by];
+}
+const DX = [1, -1, 0, 0, 1, 1, -1, -1], DY = [0, 0, 1, -1, 1, -1, 1, -1];
+// The cheapest 8-connected route from a seed pixel, strong edges cheap:
+// Dijkstra over the edge map, grown only as far as a target needs. Steps cost
+// whole numbers, so the queue is a ring of buckets with constant-time push
+// and pop (Dial's algorithm). Pixels carry a generation stamp, so a new seed
+// clears nothing, and the 1 px border is stamped settled, so no step needs a
+// bounds check
+class Livewire {
+  constructor(F) {
+    const W = F.W, n = W * F.H;
+    this.W = W; this.H = F.H; this.g = gradField(F);
+    this.dist = new Int32Array(n); this.mark = new Uint32Array(n); this.dir = new Uint8Array(n);
+    this.off = DX.map((dx, d) => DY[d] * W + dx);
+    // A straight step costs 1 on the strongest edge and 65 on flat picture, a
+    // diagonal one 1.41 times that; the ring outnumbers the dearest step
+    this.step = new Int32Array(512);
+    for (let i = 0; i < 256; i++) {
+      const u = 1 - i / 255, c = 64 * (0.02 + u * u);
+      this.step[i] = Math.max(1, Math.round(c)); this.step[256 + i] = Math.max(1, Math.round(c * Math.SQRT2));
+    }
+    this.head = new Int32Array(128); this.nv = new Int32Array(1 << 15); this.nn = new Int32Array(1 << 15);
+    this.gen = 0; this.seed = -1; this.at = 0; this.count = 0; this.top = 0; this.free = -1;
+  }
+  // The pixel at (x, y), kept off the border
+  index(x, y) { return Math.min(this.H - 2, Math.max(1, Math.round(y))) * this.W + Math.min(this.W - 2, Math.max(1, Math.round(x))); }
+  start(x, y) {
+    const W = this.W, H = this.H, mark = this.mark, settled = (this.gen += 2) + 1;
+    for (let i = 0; i < W; i++) { mark[i] = settled; mark[(H - 1) * W + i] = settled; }
+    for (let j = 0; j < H; j++) { mark[j * W] = settled; mark[j * W + W - 1] = settled; }
+    this.head.fill(-1); this.at = 0; this.count = 0; this.top = 0; this.free = -1;
+    const v = this.index(x, y);
+    this.seed = v; this.dist[v] = 0; mark[v] = this.gen; this.push(0, v);
+  }
+  push(d, v) {
+    let k = this.free;
+    if (k >= 0) this.free = this.nn[k];
+    else {
+      if (this.top === this.nv.length) {
+        const nv = new Int32Array(this.top * 2), nn = new Int32Array(this.top * 2);
+        nv.set(this.nv); nn.set(this.nn); this.nv = nv; this.nn = nn;
+      }
+      k = this.top++;
+    }
+    const b = d & 127;
+    this.nv[k] = v; this.nn[k] = this.head[b]; this.head[b] = k; this.count++;
+  }
+  // Settles pixels until `to` is settled or `budget` are spent; true once it is
+  grow(to, budget) {
+    const {g, dist, mark, dir, off, step, head} = this, seen = this.gen, done = seen + 1;
+    while (mark[to] !== done && this.count > 0 && budget-- > 0) {
+      while (head[this.at & 127] < 0) this.at++;
+      const b = this.at & 127, k = head[b], v = this.nv[k];
+      head[b] = this.nn[k]; this.nn[k] = this.free; this.free = k; this.count--;
+      if (mark[v] === done) continue;
+      mark[v] = done;
+      for (let d = 0; d < 8; d++) {
+        const u = v + off[d];
+        if (mark[u] === done) continue;
+        const nd = this.at + step[(d & 4) << 6 | g[u]];
+        if (mark[u] !== seen || nd < dist[u]) { mark[u] = seen; dist[u] = nd; dir[u] = d; this.push(nd, u); }
+      }
+    }
+    return mark[to] === done;
+  }
+  // Pixel indices from the seed to `to`, once `to` is settled
+  route(to) {
+    const out = [];
+    if (this.mark[to] !== this.gen + 1) return out;
+    for (let v = to; ; v -= this.off[this.dir[v]]) { out.push(v); if (v === this.seed) break; }
+    return out.reverse();
+  }
+}
+
 // ---------------------------------------------------------------- state
 const S = {
   W: {}, ctx: {},
@@ -254,15 +617,30 @@ const S = {
   tool: 'select', occEdit: false,
   reveal: {source: 'wallpaper', filter: {}, image: null, canvas: null, changed: false},
   out: {w: 1920, h: 1080},
-  view: {zoom: 1, panx: 0, pany: 0, dim: 0, frame: true, handles: true, play: !reduceMotion, lw: 3, dot: 5, grab: 10},
+  // Sizes are screen pixels; snap reach and tolerance are output pixels
+  view: {zoom: 1, panx: 0, pany: 0, dim: 0, frame: true, handles: true, arrows: true, play: !reduceMotion,
+    lw: 2, dot: 5, grab: 10, reach: 16, stiff: 5, tol: 1.5},
+  // The magnetic trace while one runs: the list it grows, from which end
+  trace: null,
 };
+// How the page is viewed is kept per browser, not per wallpaper
+const VIEW_KEYS = ['dim', 'frame', 'handles', 'arrows', 'lw', 'dot', 'grab', 'reach', 'stiff', 'tol'];
+try {
+  const v = JSON.parse(localStorage.getItem('view') || '{}');
+  for (const k of VIEW_KEYS) if (typeof v[k] === typeof S.view[k]) S.view[k] = v[k];
+} catch {}
+function keepView() { try { localStorage.setItem('view', JSON.stringify(Object.fromEntries(VIEW_KEYS.map(k => [k, S.view[k]])))); } catch {} }
 let saved = '', hist = [], future = [];
 const cp = () => S.paths[S.cur];
+// Bumped by every edit: geometry worked out from the paths is cached against it
+let geomVer = 0;
+function touch() { geomVer++; }
 
 // ---------------------------------------------------------------- loading
 img.onload = () => {
   const k = Math.min(1, 2560 / img.naturalWidth);
-  for (const c of [base, fx, ui]) { c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k); }
+  for (const c of [base, fx]) { c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k); }
+  sizeUI();
   Promise.all([fetch('/existing').then(r => r.json().then(j => r.ok ? j : {broken: j.error || 'it will not read'})), fetch('/context').then(r => r.json())])
     .then(([w, ctx]) => {
       load(w.broken ? {} : w || {}, ctx || {});
@@ -305,7 +683,7 @@ function load(W, ctx) {
       S.occ.push({name, shape: 'skyline', pts: p.occlude.map(v => ({x: v[0], y: v[1]}))});
       cut = [name];
     }
-    return {pts: (p.points || []).map(v => ({x: v[0], y: v[1], s: v[2] ?? 1, a: v.length > 3 ? v[3] : null})),
+    return {pts: (p.points || []).map((v, k) => ({x: v[0], y: v[1], s: v[2] ?? 1, a: v.length > 3 ? v[3] : null, t: p.tension?.[k] ?? 0})),
       bars: src === c.path ? (p.bars ?? null) : null, height: p.height ?? null, width: p.width ?? null,
       up: !!(p.upright ?? c.upright), fl: !!(p.flip ?? c.flip), cut, pal: src === c.path ? ownPal(p.colors) : null};
   }).filter(p => p.pts.length);
@@ -447,26 +825,33 @@ function circleBox() {
   return {d, left: clamp(at[0], 0, fw), top: clamp(at[1], 0, fh)};
 }
 
-// Catmull-Rom through the points, matching curve.rs, in canvas pixels
-function cr(p0, p1, p2, p3, t) {
-  const t2 = t * t, t3 = t2 * t;
-  return [0, 1].map(i => 0.5 * ((2 * p1[i]) + (-p0[i] + p2[i]) * t + (2 * p0[i] - 5 * p1[i] + 4 * p2[i] - p3[i]) * t2 + (-p0[i] + 3 * p1[i] - 3 * p2[i] + p3[i]) * t3));
-}
+// The spline through a path's points as curve.rs densifies it, PER steps a
+// segment, in canvas pixels: position, scale, angle (NaN where the path
+// decides) and running length. Cached until the next edit
+const PER = 16, denseCache = new WeakMap();
 function dense(pts) {
-  if (pts.length < 2) return [];
-  const o = [], n = pts.length, W = base.width, H = base.height, P = j => [pts[j].x * W, pts[j].y * H];
-  for (let i = 0; i < n - 1; i++) {
-    const p0 = P(Math.max(0, i - 1)), p1 = P(i), p2 = P(i + 1), p3 = P(Math.min(n - 1, i + 2));
-    for (let k = 0; k < 16; k++) {
-      const t = k / 16, a1 = pts[i].a, a2 = pts[i + 1].a;
-      const a = a1 != null && a2 != null ? a1 + (a2 - a1) * t : a1 ?? a2;
-      o.push({p: cr(p0, p1, p2, p3, t), s: pts[i].s + (pts[i + 1].s - pts[i].s) * t, a});
+  const hit = denseCache.get(pts);
+  if (hit && hit.ver === geomVer) return hit;
+  const n = pts.length, m = n < 2 ? 0 : (n - 1) * PER + 1, W = base.width, H = base.height;
+  const d = {ver: geomVer, n: m, x: new Float32Array(m), y: new Float32Array(m), s: new Float32Array(m), a: new Float32Array(m), acc: new Float32Array(m)};
+  if (m) {
+    const P = pts.map(q => ({x: q.x * W, y: q.y * H, t: q.t || 0})), o = new Float64Array(8);
+    for (let i = 0; i < n - 1; i++) {
+      spanOf(P, i, o);
+      const a1 = pts[i].a, a2 = pts[i + 1].a, s1 = pts[i].s, s2 = pts[i + 1].s;
+      for (let k = 0; k < PER; k++) {
+        const t = k / PER, j = i * PER + k;
+        d.x[j] = spanX(o, t); d.y[j] = spanY(o, t); d.s[j] = s1 + (s2 - s1) * t;
+        d.a[j] = a1 != null && a2 != null ? lerpDeg(a1, a2, t) : a1 ?? a2 ?? NaN;
+      }
     }
+    const last = pts[n - 1], j = m - 1;
+    d.x[j] = last.x * W; d.y[j] = last.y * H; d.s[j] = last.s; d.a[j] = last.a ?? NaN;
+    for (let k = 1; k < m; k++) d.acc[k] = d.acc[k - 1] + Math.hypot(d.x[k] - d.x[k - 1], d.y[k] - d.y[k - 1]);
   }
-  o.push({p: [pts[n - 1].x * W, pts[n - 1].y * H], s: pts[n - 1].s, a: pts[n - 1].a});
-  return o;
+  denseCache.set(pts, d);
+  return d;
 }
-function arcLen(d) { let t = 0; for (let i = 1; i < d.length; i++) t += Math.hypot(d[i].p[0] - d[i - 1].p[0], d[i].p[1] - d[i - 1].p[1]); return t; }
 // curve::allocate: named counts exactly, the rest by length among the paths
 // that name none; counts that cannot add up to the total are scaled to it
 function alloc(lens, fixed, total) {
@@ -488,33 +873,33 @@ function split(w, total) {
   return out;
 }
 // Every curve bar: base, unit normal, full reach and width, all in canvas
-// pixels, and the path it belongs to
+// pixels, and the path it belongs to. Cached until the next edit
+let barsCache = {ver: -1, bars: []};
 function curveBars() {
+  if (barsCache.ver === geomVer) return barsCache.bars;
   const ds = S.paths.map(p => dense(p.pts));
-  const usable = ds.map((d, i) => d.length > 1 ? i : -1).filter(i => i >= 0);
-  const total = effectiveBars()[0];
-  const counts = alloc(usable.map(i => arcLen(ds[i])), usable.map(i => S.paths[i].bars), total);
+  const usable = ds.flatMap((d, i) => d.n > 1 ? [i] : []);
+  const counts = alloc(usable.map(i => ds[i].acc[ds[i].n - 1]), usable.map(i => S.paths[i].bars), effectiveBars()[0]);
   const f = fit(), outH = base.height / f.sy, outW = base.width / f.sx, bars = [];
   usable.forEach((pi, k) => {
-    const d = ds[pi], P = S.paths[pi], N = counts[k];
+    const d = ds[pi], P = S.paths[pi], N = counts[k], acc = d.acc, tot = acc[d.n - 1];
     const reach = (P.height ?? S.curve.height ?? RENDER.path_height) * outH;
     const width = (P.width ?? S.curve.width ?? RENDER.path_width) * outW;
-    const acc = [0]; let tot = 0;
-    for (let i = 1; i < d.length; i++) { tot += Math.hypot(d[i].p[0] - d[i - 1].p[0], d[i].p[1] - d[i - 1].p[1]); acc.push(tot); }
     let seg = 0;
     for (let i = 0; i < N; i++) {
       const target = tot * (i + 0.5) / N;
-      while (seg + 2 < d.length && acc[seg + 1] < target) seg++;
+      while (seg + 2 < d.n && acc[seg + 1] < target) seg++;
       const span = Math.max(acc[seg + 1] - acc[seg], 1e-6), t = clamp((target - acc[seg]) / span, 0, 1);
-      const a = d[seg].p, b = d[seg + 1].p, s = d[seg].s + (d[seg + 1].s - d[seg].s) * t;
+      const ax = d.x[seg], ay = d.y[seg], bx = d.x[seg + 1], by = d.y[seg + 1], s = d.s[seg] + (d.s[seg + 1] - d.s[seg]) * t;
       let nx, ny;
-      if (d[seg].a != null) { const r = d[seg].a * Math.PI / 180; nx = Math.sin(r); ny = -Math.cos(r); }
+      if (!Number.isNaN(d.a[seg])) { const r = d.a[seg] * Math.PI / 180; nx = Math.sin(r); ny = -Math.cos(r); }
       else if (P.up) { nx = 0; ny = -1; }
-      else { const dx = b[0] - a[0], dy = b[1] - a[1], L = Math.hypot(dx, dy) || 1; nx = dy / L; ny = -dx / L; }
+      else { const dx = bx - ax, dy = by - ay, L = Math.hypot(dx, dy) || 1; nx = dy / L; ny = -dx / L; }
       if (P.fl) { nx = -nx; ny = -ny; }
-      bars.push({x: a[0] + (b[0] - a[0]) * t, y: a[1] + (b[1] - a[1]) * t, nx, ny, reach: reach * s, width: width * s, path: pi});
+      bars.push({x: ax + (bx - ax) * t, y: ay + (by - ay) * t, nx, ny, reach: reach * s, width: width * s, path: pi});
     }
   });
+  barsCache = {ver: geomVer, bars};
   return bars;
 }
 // Which occluders cut path i, as indices
@@ -629,15 +1014,8 @@ function drawPreview(t) {
       fxx.fill(); fxx.globalCompositeOperation = 'source-over';
     }
   } else {
-    const bars = curveBars(), ia = val('circle', 'inner_alpha'), oa = val('circle', 'outer_alpha');
-    // Each path in its own palette or the wallpaper's; along the row, a
-    // palette runs over the bars drawn in it, in order
-    const pals = S.paths.map(p => p.pal ? resolvePal(p.pal) : PAL), run = b => S.paths[b.path].pal ? b.path : -1;
-    const runs = new Map(), along = bars.map(b => { const k = run(b), at = runs.get(k) || 0; runs.set(k, at + 1); return at; });
-    // One pass per distinct set of occluders: draw that set's bars, then
-    // punch every occluder in the set out of them - the union, like the mask
-    const groups = new Map();
-    bars.forEach((b, i) => { const key = cutters(b.path).join(','); if (!groups.has(key)) groups.set(key, []); groups.get(key).push([b, i]); });
+    const {bars, run, runs, along, groups} = curveLayout(), ia = val('circle', 'inner_alpha'), oa = val('circle', 'outer_alpha');
+    const pals = S.paths.map(p => p.pal ? resolvePal(p.pal) : PAL);
     for (const [key, list] of groups) {
       const layer = key ? scratch() : fxx;
       for (const [b, i] of list) {
@@ -677,6 +1055,20 @@ function drawPreview(t) {
   }
   fxx.restore();
 }
+// What the curve preview needs that only an edit changes. Each path is drawn
+// in its own palette or the wallpaper's; along the row, a palette runs over
+// the bars drawn in it, in order. Bars are grouped by the set of occluders
+// cutting them: one pass per set, then every occluder in it punched out, the
+// union, as the mask does
+let layoutCache = {ver: -1};
+function curveLayout() {
+  if (layoutCache.ver === geomVer) return layoutCache;
+  const bars = curveBars(), run = b => S.paths[b.path].pal ? b.path : -1, runs = new Map(), groups = new Map();
+  const along = bars.map(b => { const k = run(b), at = runs.get(k) || 0; runs.set(k, at + 1); return at; });
+  bars.forEach((b, i) => { const key = cutters(b.path).join(','); if (!groups.has(key)) groups.set(key, []); groups.get(key).push([b, i]); });
+  layoutCache = {ver: geomVer, bars, run, runs, along, groups};
+  return layoutCache;
+}
 const scratchCanvases = {};
 function scratch(name = 'layer') {
   let c = scratchCanvases[name];
@@ -699,10 +1091,27 @@ function startLoop() {
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S.view.play) startLoop(); });
 
-function drawUI() {
+// The overlay is drawn in canvas pixels through the zoom and pan, its line
+// widths and point sizes in screen pixels. drawUI follows an edit; paintUI
+// alone follows a change of view or of the pointer
+let dpr = 1, UNIT = 1, paintQueued = 0, hoverAt = null;
+const SEL = '#ffd60a';
+function sizeUI() {
+  const r = $('stage').getBoundingClientRect();
+  dpr = devicePixelRatio || 1;
+  const w = Math.max(1, Math.round(r.width * dpr)), h = Math.max(1, Math.round(r.height * dpr));
+  if (ui.width !== w || ui.height !== h) { ui.width = w; ui.height = h; }
+}
+function requestPaint() { if (!paintQueued) paintQueued = requestAnimationFrame(() => { paintQueued = 0; paintUI(); }); }
+function drawUI() { touch(); paintUI(); status(); }
+function paintUI() {
+  ux.setTransform(1, 0, 0, 1, 0, 0);
   ux.clearRect(0, 0, ui.width, ui.height);
   if (!img.naturalWidth) return;
-  const lw = S.view.lw * ui.width / 1600, dot = S.view.dot * ui.width / 1600;
+  const b = imgRect(), s = ui.getBoundingClientRect(), k = b.width / base.width * dpr;
+  ux.setTransform(k, 0, 0, k, (b.left - s.left) * dpr, (b.top - s.top) * dpr);
+  UNIT = dpr / k;
+  const lw = S.view.lw * UNIT, dot = S.view.dot * UNIT;
   ux.lineWidth = lw;
   if (S.fig === 'bars') {
     const b = band(), [x0, y0] = o2c(b.left, b.top), [x1, y1] = o2c(b.left + b.width, b.top + b.height);
@@ -718,33 +1127,102 @@ function drawUI() {
     ux.beginPath(); ux.arc(x0 + R, y0 + R, R, 0, 7); ux.stroke(); ux.setLineDash([]);
     handle(x0 + R, y0 + R, dot * 1.2, '#fff'); handle(x0 + 2 * R, y0 + R, dot * 1.2, getComputedStyle(document.documentElement).getPropertyValue('--accent'));
   } else {
+    const W = base.width, H = base.height;
     // Occluders first, then paths on top
     S.occ.forEach((o, k) => {
-      if (o.pts.length < 2) { if (S.view.handles) o.pts.forEach(p => handle(p.x * ui.width, p.y * ui.height, dot, OCC_COLOURS[k % 8])); return; }
-      const active = S.occEdit && k === S.curOcc;
+      const col = OCC_COLOURS[k % 8], active = S.occEdit && k === S.curOcc;
+      if (o.pts.length < 2) { if (S.view.handles) o.pts.forEach((p, i) => handle(p.x * W, p.y * H, dot, active && i === S.sel ? SEL : col)); return; }
       ux.globalAlpha = active ? 1 : 0.55;
-      ux.beginPath(); occPolygon(o, ux); ux.fillStyle = OCC_COLOURS[k % 8] + '22'; ux.fill('evenodd');
-      ux.strokeStyle = OCC_COLOURS[k % 8]; ux.beginPath();
-      o.pts.forEach((p, i) => i ? ux.lineTo(p.x * ui.width, p.y * ui.height) : ux.moveTo(p.x * ui.width, p.y * ui.height));
+      ux.beginPath(); occPolygon(o, ux); ux.fillStyle = col + '22'; ux.fill('evenodd');
+      ux.strokeStyle = col; ux.lineWidth = lw; ux.beginPath();
+      o.pts.forEach((p, i) => i ? ux.lineTo(p.x * W, p.y * H) : ux.moveTo(p.x * W, p.y * H));
       if (o.shape === 'closed') ux.closePath();
       ux.stroke(); ux.globalAlpha = 1;
-      if (S.view.handles && active) o.pts.forEach((p, i) => handle(p.x * ui.width, p.y * ui.height, dot, i === S.sel ? '#ffd60a' : OCC_COLOURS[k % 8]));
+      if (S.view.handles && active) o.pts.forEach((p, i) => handle(p.x * W, p.y * H, dot, i === S.sel ? SEL : col, false, i === 0));
     });
     S.paths.forEach((P, i) => {
-      const d = dense(P.pts), active = !S.occEdit && i === S.cur;
+      const d = dense(P.pts), active = !S.occEdit && i === S.cur, col = PATH_COLOURS[i % 8];
       ux.globalAlpha = active ? 1 : 0.45;
-      if (d.length > 1) { ux.strokeStyle = PATH_COLOURS[i % 8]; ux.beginPath(); d.forEach((q, k) => k ? ux.lineTo(q.p[0] * ui.width / base.width, q.p[1] * ui.height / base.height) : ux.moveTo(q.p[0] * ui.width / base.width, q.p[1] * ui.height / base.height)); ux.stroke(); }
-      if (S.view.handles && (active || !S.occEdit)) P.pts.forEach((p, k) => handle(p.x * ui.width, p.y * ui.height, dot * (active ? 1 : 0.7), active && k === S.sel ? '#ffd60a' : PATH_COLOURS[i % 8]));
+      if (d.n > 1) {
+        ux.strokeStyle = col; ux.lineWidth = lw; ux.beginPath(); ux.moveTo(d.x[0], d.y[0]);
+        for (let j = 1; j < d.n; j++) ux.lineTo(d.x[j], d.y[j]);
+        ux.stroke();
+        if (active && S.view.arrows) arrows(d, col);
+      }
+      if (S.view.handles && (active || !S.occEdit)) P.pts.forEach((q, j) => handle(q.x * W, q.y * H, dot * (active ? 1 : 0.7), active && j === S.sel ? SEL : col, (q.t || 0) >= 0.75, active && j === 0 && P.pts.length > 1));
       ux.globalAlpha = 1;
     });
+    if (S.view.handles) drawKnobs(dot);
+    drawHover(dot);
+    drawTrace(lw);
   }
   placePointPop();
-  status();
 }
-function handle(x, y, r, fill) { ux.beginPath(); ux.arc(x, y, r, 0, 7); ux.fillStyle = fill; ux.fill(); ux.lineWidth = Math.max(1, r / 3); ux.strokeStyle = '#0d0d11'; ux.stroke(); }
+// A point: round, or a diamond where the path turns a corner, ringed where
+// the path starts
+function handle(x, y, r, fill, corner, start) {
+  ux.beginPath();
+  if (corner) { const c = r * 1.3; ux.moveTo(x, y - c); ux.lineTo(x + c, y); ux.lineTo(x, y + c); ux.lineTo(x - c, y); ux.closePath(); }
+  else ux.arc(x, y, r, 0, 7);
+  ux.fillStyle = fill; ux.fill(); ux.lineWidth = Math.max(UNIT, r / 3); ux.strokeStyle = '#0d0d11'; ux.stroke();
+  if (start) { ux.beginPath(); ux.arc(x, y, r + 3 * UNIT, 0, 7); ux.lineWidth = 1.5 * UNIT; ux.strokeStyle = fill; ux.stroke(); }
+}
+// Chevrons along the active path, pointing the way it runs: the first bar
+// sits where it starts
+function arrows(d, col) {
+  const gap = 110 * UNIT, size = 5 * UNIT, total = d.acc[d.n - 1];
+  ux.strokeStyle = col; ux.lineWidth = 1.5 * UNIT; ux.beginPath();
+  for (let at = gap / 2, j = 1; at < total; at += gap) {
+    while (j < d.n - 1 && d.acc[j] < at) j++;
+    const dx = d.x[j] - d.x[j - 1], dy = d.y[j] - d.y[j - 1], l = Math.hypot(dx, dy);
+    if (l < 1e-6) continue;
+    const ex = dx / l, ey = dy / l, t = (at - d.acc[j - 1]) / l, x = d.x[j - 1] + dx * t, y = d.y[j - 1] + dy * t;
+    ux.moveTo(x - ex * size - ey * size * 0.7, y - ey * size + ex * size * 0.7);
+    ux.lineTo(x, y);
+    ux.lineTo(x - ex * size + ey * size * 0.7, y - ey * size - ex * size * 0.7);
+  }
+  ux.stroke();
+}
+// The selected point's handles, hollow when shorter than they are drawn
+function drawKnobs(dot) {
+  const K = knobs();
+  if (!K) return;
+  ux.strokeStyle = SEL; ux.lineWidth = 1.5 * UNIT; ux.beginPath();
+  for (const a of K.arms) { ux.moveTo(K.x, K.y); ux.lineTo(a.x, a.y); }
+  ux.stroke();
+  const r = dot * 0.7;
+  for (const a of K.arms) {
+    ux.beginPath(); ux.rect(a.x - r, a.y - r, 2 * r, 2 * r);
+    ux.fillStyle = K.short ? '#0d0d11' : SEL; ux.fill(); ux.strokeStyle = K.short ? SEL : '#0d0d11'; ux.stroke();
+  }
+}
+// Where a click would go: a ring on the line where it inserts, or a dashed
+// lead from the end it adds to
+function drawHover(dot) {
+  const h = hoverAt, L = activeList();
+  if (!h || !L || S.trace || drag) return;
+  const W = base.width, H = base.height;
+  ux.strokeStyle = S.occEdit ? OCC_COLOURS[S.curOcc % 8] : PATH_COLOURS[S.cur % 8]; ux.lineWidth = 1.5 * UNIT;
+  if (!h.insert && L[h.from]) {
+    ux.setLineDash([4 * UNIT, 4 * UNIT]); ux.beginPath(); ux.moveTo(L[h.from].x * W, L[h.from].y * H); ux.lineTo(h.x * W, h.y * H); ux.stroke(); ux.setLineDash([]);
+  }
+  ux.beginPath(); ux.arc(h.x * W, h.y * H, dot, 0, 7); ux.stroke();
+  if (h.insert) { const c = dot * 0.6; ux.beginPath(); ux.moveTo(h.x * W - c, h.y * H); ux.lineTo(h.x * W + c, h.y * H); ux.moveTo(h.x * W, h.y * H - c); ux.lineTo(h.x * W, h.y * H + c); ux.stroke(); }
+}
+// The magnetic trace from its anchor to the pointer, not yet fixed
+function drawTrace(lw) {
+  const T = S.trace;
+  if (!T || !T.route || T.route.length < 2) return;
+  const F = field(), kx = base.width / F.W, ky = base.height / F.H;
+  ux.strokeStyle = S.occEdit ? OCC_COLOURS[S.curOcc % 8] : PATH_COLOURS[S.cur % 8]; ux.lineWidth = lw; ux.setLineDash([6 * UNIT, 4 * UNIT]);
+  ux.beginPath();
+  T.route.forEach((v, j) => { const x = (v % F.W + 0.5) * kx, y = (Math.floor(v / F.W) + 0.5) * ky; if (j) ux.lineTo(x, y); else ux.moveTo(x, y); });
+  ux.stroke(); ux.setLineDash([]);
+}
 
 // ---------------------------------------------------------------- view
-function applyView() { $('view').style.transform = `translate(${S.view.panx}px,${S.view.pany}px) scale(${S.view.zoom})`; $('zoomv').textContent = Math.round(S.view.zoom * 100) + '%'; }
+function applyView() { $('view').style.transform = `translate(${S.view.panx}px,${S.view.pany}px) scale(${S.view.zoom})`; $('zoomv').textContent = Math.round(S.view.zoom * 100) + '%'; paintUI(); }
+new ResizeObserver(() => { sizeUI(); paintUI(); }).observe($('stage'));
 function fitView() { S.view.zoom = 1; S.view.panx = S.view.pany = 0; applyView(); }
 $('stage').addEventListener('wheel', e => {
   e.preventDefault();
@@ -756,15 +1234,18 @@ $('stage').addEventListener('wheel', e => {
 }, {passive: false});
 
 // ---------------------------------------------------------------- pointer
-// Canvas-normalised position of a pointer event: getBoundingClientRect
-// already includes the zoom transform
-function pos(e) { const b = ui.getBoundingClientRect(); return {x: (e.clientX - b.left) / b.width, y: (e.clientY - b.top) / b.height}; }
-function grabPx() { const r = ui.getBoundingClientRect(); return S.view.grab * ui.width / Math.max(1, r.width); }
+// Where a pointer is, as a fraction of the image: the image's box already
+// carries the zoom
+function imgRect() { return base.getBoundingClientRect(); }
+function pos(e) { const b = imgRect(); return {x: (e.clientX - b.left) / b.width, y: (e.clientY - b.top) / b.height}; }
+// The grab radius in canvas pixels
+function grabPx() { return S.view.grab * base.width / Math.max(1, imgRect().width); }
 function activeList() { return S.occEdit ? (S.occ[S.curOcc]?.pts ?? null) : cp().pts; }
 function nearest(p, list) {
-  let bi = -1, bd = Infinity;
-  (list || []).forEach((q, i) => { const d = Math.hypot((q.x - p.x) * ui.width, (q.y - p.y) * ui.height); if (d < bd) { bd = d; bi = i; } });
-  return bd < grabPx() ? bi : -1;
+  const W = base.width, H = base.height;
+  let bi = -1, bd = grabPx();
+  (list || []).forEach((q, i) => { const d = Math.hypot((q.x - p.x) * W, (q.y - p.y) * H); if (d < bd) { bd = d; bi = i; } });
+  return bi;
 }
 let drag = null, panning = null;
 ui.addEventListener('pointerdown', e => {
@@ -773,13 +1254,13 @@ ui.addEventListener('pointerdown', e => {
   const p = pos(e); ui.setPointerCapture(e.pointerId);
   if (S.fig === 'bars') {
     const b = band(), [x0, y0] = o2c(b.left, b.top), [x1, y1] = o2c(b.left + b.width, b.top + b.height);
-    const px = p.x * ui.width, py = p.y * ui.height, g = grabPx();
+    const px = p.x * base.width, py = p.y * base.height, g = grabPx();
     const edge = Math.abs(px - x0) < g ? 'l' : Math.abs(px - x1) < g ? 'r' : Math.abs(py - (b.down && !b.mirror ? y1 : y0)) < g && px > x0 && px < x1 ? 'reach' : (px > x0 && px < x1 && py > y0 && py < y1) ? 'move' : null;
     if (edge) { snapshot(); drag = {kind: 'band', edge, start: c2o(px, py), band: b}; }
     return;
   }
   if (S.fig === 'circle') {
-    const c = circleBox(), [x0, y0] = o2c(c.left, c.top), R = c.d / 2 * scale(), px = p.x * ui.width, py = p.y * ui.height;
+    const c = circleBox(), [x0, y0] = o2c(c.left, c.top), R = c.d / 2 * scale(), px = p.x * base.width, py = p.y * base.height;
     const dc = Math.hypot(px - (x0 + R), py - (y0 + R));
     if (Math.abs(dc - R) < grabPx() * 1.2) { snapshot(); drag = {kind: 'rim'}; }
     else if (dc < R) { snapshot(); drag = {kind: 'circle', off: [px - (x0 + R), py - (y0 + R)]}; }
@@ -787,17 +1268,58 @@ ui.addEventListener('pointerdown', e => {
   }
   const L = activeList();
   if (!L) { toast('Add an occluder first'); return; }
-  if (S.tool === 'paint') { snapshot(); drag = {kind: 'paint'}; L.push(pt(p)); order(L); S.sel = -1; drawUI(); return; }
-  const i = e.shiftKey ? -1 : nearest(p, L);
-  snapshot();
-  if (i >= 0) { S.sel = i; drag = {kind: 'point', held: L[i], angle: e.altKey && !S.occEdit}; }
-  else { const q = pt(p); L.push(q); order(L); S.sel = L.indexOf(q); drag = {kind: 'point', held: q, angle: false}; }
-  refreshPoint(); drawUI();
+  // The overlay covers the stage; only the picture takes points
+  if (p.x < -0.02 || p.y < -0.02 || p.x > 1.02 || p.y > 1.02) return;
+  if (S.tool === 'magnet') magnetDown(p);
+  else if (S.tool === 'paint') paintStart(p);
+  else penDown(p, e);
 });
+// The pen: drag a point or a handle; a click on the line inserts a point
+// there, anywhere else adds one after the last point, or before the first
+// while that one is selected. Shift always adds, Ctrl lands on an edge
+function penDown(p, e) {
+  const L = activeList(), W = base.width, H = base.height, sel = L[S.sel];
+  snapshot();
+  const own = !!sel && Math.hypot((sel.x - p.x) * W, (sel.y - p.y) * H) < grabPx() * 0.6;
+  const k = own || e.shiftKey ? null : knobAt(p);
+  if (k) { drag = {kind: 'handle', ...k}; return; }
+  const i = e.shiftKey ? -1 : own ? S.sel : nearest(p, L);
+  popOpen = i >= 0;
+  if (i >= 0) { S.sel = i; drag = {kind: 'point', held: L[i], angle: e.altKey && !S.occEdit}; refreshPoint(); drawUI(); return; }
+  const hit = e.shiftKey ? null : hitLine(p, L), head = !hit && S.sel === 0 && L.length > 1;
+  const at = hit ? hit.seg + 1 : head ? 0 : L.length;
+  const q = hit ? between(L, hit) : pt(e.ctrlKey ? edgeNear(p) : p, L[head ? 0 : L.length - 1]);
+  L.splice(at, 0, q); S.sel = at;
+  drag = {kind: 'point', held: q, angle: false};
+  refreshPoint(); drawUI();
+}
+// A painted stroke grows the line from the end nearer where it starts, and
+// is thinned once the button is up
+function paintStart(p) {
+  const L = activeList(), n = nearest(p, L), head = L.length > 1 && (n === 0 || (n < 0 && S.sel === 0));
+  snapshot();
+  const q = pt(p, L[head ? 0 : L.length - 1]);
+  if (head) L.unshift(q); else L.push(q);
+  drag = {kind: 'paint', head, n: 1, last: q}; S.sel = -1; drawUI();
+}
+function paintMove(p) {
+  const L = activeList(), d = drag, step = 4 * base.width / imgRect().width;
+  if (Math.hypot((p.x - d.last.x) * base.width, (p.y - d.last.y) * base.height) < step) return;
+  const q = pt(p, d.last);
+  if (d.head) L.unshift(q); else L.push(q);
+  d.last = q; d.n++; drawUI();
+}
+function paintEnd() {
+  const L = activeList(), d = drag, lo = d.head ? 0 : L.length - d.n, stroke = L.slice(lo, lo + d.n);
+  if (stroke.length < 3) return;
+  const W = base.width, H = base.height, P = stroke.map(q => ({x: q.x * W, y: q.y * H})), eps = 1.5 * W / imgRect().width;
+  const keep = S.occEdit ? rdpIdx(P, eps) : fitSpline(P, eps);
+  L.splice(lo, d.n, ...keep.map(i => stroke[i]));
+}
 ui.addEventListener('pointermove', e => {
   if (panning) { S.view.panx = e.clientX - panning.x; S.view.pany = e.clientY - panning.y; applyView(); return; }
   if (!drag) { hover(e); return; }
-  const p = pos(e), px = p.x * ui.width, py = p.y * ui.height;
+  const p = pos(e), px = p.x * base.width, py = p.y * base.height;
   if (drag.kind === 'band') {
     const [ox, oy] = c2o(px, py), {w, h} = S.out, b = drag.band, dx = ox - drag.start[0], dy = oy - drag.start[1];
     const snap = v => Math.abs(v) < 0.006 ? 0 : Math.abs(v - 1) < 0.006 ? 1 : v;
@@ -833,32 +1355,109 @@ ui.addEventListener('pointermove', e => {
     syncFields(); drawUI(); return;
   }
   const L = activeList();
-  if (drag.kind === 'paint') {
-    const last = L[L.length - 1], step = Math.max(6, ui.width / 160);
-    if (!last || Math.hypot((p.x - last.x) * ui.width, (p.y - last.y) * ui.height) >= step) { L.push(pt(p)); order(L); drawUI(); }
-    return;
+  if (drag.kind === 'paint') { paintMove(p); return; }
+  if (drag.kind === 'handle') {
+    const q = L[S.sel], along = ((px - drag.x) * drag.ex + (py - drag.y) * drag.ey) * drag.sign;
+    q.t = Math.round(clamp(1 - along / drag.full, -1, 1) * 100) / 100;
+    refreshPoint(); drawUI(); return;
   }
   const q = drag.held;
-  if (drag.angle) { q.a = Math.round(Math.atan2((p.x - q.x) * ui.width, -(p.y - q.y) * ui.height) * 180 / Math.PI); refreshPoint(); }
-  else { q.x = clamp(p.x, 0, 1); q.y = clamp(p.y, 0, 1); order(L); S.sel = L.indexOf(q); }
+  if (drag.angle) { q.a = Math.round(Math.atan2(px - q.x * base.width, -(py - q.y * base.height)) * 180 / Math.PI); refreshPoint(); }
+  else { const at = e.ctrlKey ? edgeNear(p) : p; q.x = clamp(at.x, 0, 1); q.y = clamp(at.y, 0, 1); S.sel = L.indexOf(q); }
   drawUI();
 });
-const endDrag = () => { if (drag || panning) { drag = null; panning = null; commit(); } };
+const endDrag = () => {
+  if (drag?.kind === 'paint') paintEnd();
+  if (drag || panning) { drag = null; panning = null; commit(); drawUI(); }
+};
 ui.addEventListener('pointerup', endDrag); ui.addEventListener('pointercancel', endDrag);
+ui.addEventListener('pointerleave', () => { if (hoverAt) { hoverAt = null; requestPaint(); } });
+ui.addEventListener('dblclick', () => { if (S.trace) endTrace(); });
 ui.addEventListener('contextmenu', e => {
   e.preventDefault();
   if (S.fig !== 'curve') return;
   const L = activeList(), i = nearest(pos(e), L);
   if (i >= 0) { snapshot(); L.splice(i, 1); S.sel = -1; refreshPoint(); drawUI(); commit(); }
 });
-function pt(p) { return S.occEdit ? {x: clamp(p.x, 0, 1), y: clamp(p.y, 0, 1)} : {x: clamp(p.x, 0, 1), y: clamp(p.y, 0, 1), s: 1, a: null}; }
-// A path stays ordered along x so its spline never doubles back; an occluder
-// is an outline, and its order is its shape
-function order(L) { if (!S.occEdit) L.sort((a, b) => a.x - b.x); }
+// A new point at p, its scale carried over from the point it extends
+function pt(p, from) {
+  const q = {x: clamp(p.x, 0, 1), y: clamp(p.y, 0, 1)};
+  return S.occEdit ? q : Object.assign(q, {s: from?.s ?? 1, a: null, t: 0});
+}
+// Where p meets the active line within the grab radius: the segment to
+// insert into, how far along it, and the spot on the line
+function hitLine(p, L) {
+  if (!L || L.length < 2) return null;
+  const W = base.width, H = base.height, px = p.x * W, py = p.y * H;
+  let best = grabPx() ** 2, hit = null;
+  const test = (ax, ay, bx, by, seg, t0, t1) => {
+    const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+    const u = l2 ? clamp(((px - ax) * dx + (py - ay) * dy) / l2, 0, 1) : 0, qx = ax + dx * u, qy = ay + dy * u;
+    const d2 = (px - qx) ** 2 + (py - qy) ** 2;
+    if (d2 < best) { best = d2; hit = {seg, t: t0 + (t1 - t0) * u, x: qx / W, y: qy / H}; }
+  };
+  if (S.occEdit) {
+    const n = L.length, loop = S.occ[S.curOcc]?.shape === 'closed';
+    for (let i = 0; i < (loop ? n : n - 1); i++) { const a = L[i], b = L[(i + 1) % n]; test(a.x * W, a.y * H, b.x * W, b.y * H, i, 0, 1); }
+  } else {
+    const d = dense(L);
+    for (let j = 0; j + 1 < d.n; j++) { const seg = Math.floor(j / PER), k = j - seg * PER; test(d.x[j], d.y[j], d.x[j + 1], d.y[j + 1], seg, k / PER, (k + 1) / PER); }
+  }
+  return hit;
+}
+// A point inserted on the line keeps the line's scale and angle there
+function between(L, h) {
+  const a = L[h.seg], b = L[(h.seg + 1) % L.length], q = {x: h.x, y: h.y};
+  if (S.occEdit) return q;
+  q.s = Math.round((a.s + (b.s - a.s) * h.t) * 100) / 100; q.t = 0;
+  q.a = a.a != null && b.a != null ? Math.round(lerpDeg(a.a, b.a, h.t)) : a.a ?? b.a ?? null;
+  return q;
+}
+// The selected point's handles: the Bezier arms its tangent gives it, a
+// sixth of its neighbours' chord at tension 0. Drawn no shorter than the grab
+// radius, so a corner's can still be taken
+function knobs() {
+  const L = S.fig === 'curve' && !S.occEdit ? activeList() : null;
+  if (!L || S.sel < 0 || S.sel >= L.length || L.length < 2) return null;
+  const i = S.sel, n = L.length, W = base.width, H = base.height, q = L[i];
+  const a = L[Math.max(0, i - 1)], b = L[Math.min(n - 1, i + 1)];
+  const tx = (b.x - a.x) * W, ty = (b.y - a.y) * H, len = Math.hypot(tx, ty);
+  if (len < 1e-6) return null;
+  const full = len / 6, now = full * (1 - (q.t || 0)), shown = Math.max(now, 1.2 * grabPx());
+  const ex = tx / len, ey = ty / len, x = q.x * W, y = q.y * H, arms = [];
+  // The first point has no way in, the last no way out
+  if (i > 0) arms.push({x: x - ex * shown, y: y - ey * shown, sign: -1});
+  if (i < n - 1) arms.push({x: x + ex * shown, y: y + ey * shown, sign: 1});
+  return {x, y, ex, ey, full, short: now < shown, arms};
+}
+function knobAt(p) {
+  const K = knobs();
+  if (!K) return null;
+  const px = p.x * base.width, py = p.y * base.height, g = grabPx();
+  const a = K.arms.find(a => Math.hypot(px - a.x, py - a.y) < g);
+  return a ? {x: K.x, y: K.y, ex: K.ex, ey: K.ey, full: K.full, sign: a.sign} : null;
+}
+// The strongest edge near p, within the grab radius, as an image fraction
+function edgeNear(p) {
+  const F = field(), r = Math.max(2, S.view.grab * F.W / imgRect().width);
+  const [x, y] = edgeNearF(F, p.x * F.W - 0.5, p.y * F.H - 0.5, r);
+  return {x: (x + 0.5) / F.W, y: (y + 0.5) / F.H};
+}
 function hover(e) {
   if (S.fig !== 'curve') return;
-  const i = nearest(pos(e), activeList());
-  ui.style.cursor = i >= 0 ? 'grab' : S.tool === 'paint' ? 'cell' : 'crosshair';
+  const p = pos(e), L = activeList();
+  if (S.trace) { traceTo(p); return; }
+  let cursor = S.tool === 'paint' ? 'cell' : 'crosshair', hint = null;
+  if (L && S.tool === 'select') {
+    if (!e.shiftKey && (knobAt(p) || nearest(p, L) >= 0)) cursor = 'grab';
+    else {
+      const hit = e.shiftKey ? null : hitLine(p, L);
+      if (hit) hint = {insert: true, x: hit.x, y: hit.y};
+      else if (L.length) hint = {from: S.sel === 0 && L.length > 1 ? 0 : L.length - 1, x: clamp(p.x, 0, 1), y: clamp(p.y, 0, 1)};
+    }
+  }
+  ui.style.cursor = cursor;
+  if (hint || hoverAt) { hoverAt = hint; requestPaint(); }
 }
 
 // ---------------------------------------------------------------- history
@@ -867,11 +1466,12 @@ let pending = null;
 function snapshot() { pending = pending ?? state(); }
 function commit() {
   if (pending != null && pending !== state()) { hist.push(pending); if (hist.length > 300) hist.shift(); future = []; }
-  pending = null; status();
+  pending = null; touch(); status();
   // Point and bar counts in the layer list follow every edit
   if (S.fig === 'curve') renderLayers();
 }
 function restore(s) {
+  endTrace();
   const o = JSON.parse(s);
   Object.assign(S, {fig: o.fig, bars: o.bars, circle: o.circle, curve: o.curve, paths: o.paths, occ: o.occ, cur: o.cur, curOcc: o.curOcc, pal: o.pal, off: o.off});
   if (JSON.stringify(o.rf) !== JSON.stringify(S.reveal.filter) || o.rs !== S.reveal.source) { S.reveal.filter = o.rf; S.reveal.source = o.rs; S.reveal.changed = true; revealSourceChanged(); }
@@ -1133,12 +1733,14 @@ $('layersCard').addEventListener('click', e => {
 });
 try { if (localStorage.getItem('layersCollapsed')) $('layersCard').classList.add('collapsed'); } catch {}
 
-// The point editor sits beside the point it edits
+// The point editor sits beside the point it edits. It opens for a point
+// clicked on, not for one just added, where it would cover the next click
+let popOpen = false;
 function placePointPop() {
-  const pop = $('pointPop'), q = S.fig === 'curve' ? selPoint() : null;
+  const pop = $('pointPop'), q = S.fig === 'curve' && popOpen ? selPoint() : null;
   if (!q) { pop.hidden = true; return; }
   pop.hidden = false;
-  const r = ui.getBoundingClientRect(), st = $('stage').getBoundingClientRect(), dock = $('dock').getBoundingClientRect();
+  const r = imgRect(), st = $('stage').getBoundingClientRect(), dock = $('dock').getBoundingClientRect();
   const w = pop.offsetWidth, h = pop.offsetHeight;
   let x = r.left - st.left + q.x * r.width + 18, y = r.top - st.top + q.y * r.height + 18;
   const right = dock.left - st.left - 12;
@@ -1263,12 +1865,12 @@ function buildInspector() {
 
   // Curve: layers float on the left, over the image they describe
   s = section('Layers', '', 'paths above, occluders below', $('layersCard'));
-  s.innerHTML += `<div class=layers id=pathList></div><div class=btns><button class="btn small" id=addPath>+ Path</button><button class="btn small ghost" id=pathUp title="Move up: lower frequencies">↑</button><button class="btn small ghost" id=pathDown title="Move down: higher frequencies">↓</button><button class="btn small ghost" id=delPath>Delete</button></div>
+  s.innerHTML += `<div class=layers id=pathList></div><div class=btns><button class="btn small" id=addPath>+ Path</button><button class="btn small ghost" id=pathUp title="Move up: lower frequencies">↑</button><button class="btn small ghost" id=pathDown title="Move down: higher frequencies">↓</button><button class="btn small ghost" id=joinPath title="Join this path and the next into one, nearest ends together">Join</button><button class="btn small ghost" id=delPath>Delete</button></div>
     <div class=layers id=occList style="margin-top:12px"></div><div class=btns><button class="btn small" id=addSky>+ Skyline</button><button class="btn small" id=addShape>+ Shape</button><button class="btn small ghost" id=delOcc>Delete</button></div>
     <table class=grid-links id=links></table><p class=note>A cell cuts that path by that occluder. Striped cells follow the default: a path that picks none is cut by all.</p>`;
   $('addPath').onclick = () => { snapshot(); S.paths.push(newPath()); S.cur = S.paths.length - 1; S.occEdit = false; S.sel = -1; commit(); renderLayers(); drawUI(); tools(); };
   $('delPath').onclick = () => { snapshot(); S.paths.splice(S.cur, 1); if (!S.paths.length) S.paths.push(newPath()); S.cur = Math.min(S.cur, S.paths.length - 1); commit(); renderLayers(); drawUI(); };
-  $('pathUp').onclick = () => movePath(-1); $('pathDown').onclick = () => movePath(1);
+  $('pathUp').onclick = () => movePath(-1); $('pathDown').onclick = () => movePath(1); $('joinPath').onclick = joinPath;
   $('addSky').onclick = () => addOcc('skyline'); $('addShape').onclick = () => addOcc('closed');
   $('delOcc').onclick = () => {
     if (S.curOcc < 0) return; snapshot();
@@ -1279,12 +1881,17 @@ function buildInspector() {
   };
 
   s = section('Line tools', '', 'the selected layer', $('layersCard'));
-  s.innerHTML += `<div class=btns><button class="btn small" id=thin title="Drop points that barely bend the line">Thin points</button><button class="btn small" id=snap title="Pull the line onto the strongest edge near it">Snap to edge</button><button class="btn small ghost" id=clearList>Clear</button></div>
-    <div class=row style="margin-top:6px"><label>Thin ε</label><input type=range min=1 max=30 step=1 value=6 id=thinEps><output id=thinEpsV>6</output><span></span></div>
-    <div class=row><label>Snap reach</label><input type=range min=3 max=40 step=1 value=12 id=snapR><output id=snapRV>12</output><span></span></div>
-    <div class=row><label>Smoothness</label><input type=range min=1 max=24 step=1 value=6 id=snapLam><output id=snapLamV>6</output><span></span></div>`;
-  for (const id of ['thinEps', 'snapR', 'snapLam']) $(id).oninput = e => { $(id + 'V').textContent = e.target.value; };
-  $('thin').onclick = () => { const L = activeList(); if (!L) return; snapshot(); const t = rdp(L, +$('thinEps').value); L.splice(0, L.length, ...t); S.sel = -1; commit(); drawUI(); };
+  s.innerHTML += `<div class=btns><button class="btn small" id=snap title="Pull the line onto the strongest edge near it">Snap to edge</button><button class="btn small" id=thin title="Drop the points the line keeps its shape without">Thin points</button><button class="btn small" id=reverse title="Run the line the other way: the first bar moves to the other end, the bars keep their side (R)">Reverse</button><button class="btn small ghost" id=clearList>Clear</button></div>
+    <div class=row style="margin-top:6px"><label title="How far from your line the edge may be, in screen pixels">Snap reach</label><input type=range min=3 max=60 step=1 id=snapR><output id=snapRV></output><span></span></div>
+    <div class=row><label title="How hard a snapped line resists bending">Stiffness</label><input type=range min=1 max=20 step=1 id=snapLam><output id=snapLamV></output><span></span></div>
+    <div class=row><label title="How far a thinned, snapped or traced line may stray from the detail it replaces, in screen pixels. Lower keeps more points">Tolerance</label><input type=range min=0.5 max=10 step=0.5 id=thinEps><output id=thinEpsV></output><span></span></div>`;
+  for (const [id, k] of [['snapR', 'reach'], ['snapLam', 'stiff'], ['thinEps', 'tol']]) {
+    const e = $(id);
+    e.value = S.view[k]; $(id + 'V').textContent = S.view[k];
+    e.oninput = () => { S.view[k] = +e.value; $(id + 'V').textContent = e.value; keepView(); };
+  }
+  $('thin').onclick = thinActive;
+  $('reverse').onclick = reverseActive;
   $('snap').onclick = snapActive;
   $('clearList').onclick = () => { const L = activeList(); if (!L) return; snapshot(); L.length = 0; S.sel = -1; commit(); drawUI(); };
 
@@ -1332,7 +1939,12 @@ function buildInspector() {
   s = section('Point', '', 'alt-drag sets the angle', $('pointPop'));
   s.id = 'pointSec';
   s.innerHTML += `<div class=row><label>Scale</label><input type=range min=0.1 max=1.5 step=0.05 id=pScale><output id=pScaleV></output><span></span></div>
-    <div class=row><label>Angle</label><input type=range min=-180 max=180 step=1 id=pAngle><output id=pAngleV></output><button class=reset id=pAngleReset title="Follow the path">↺</button></div>`;
+    <div class=row><label>Angle</label><input type=range min=-180 max=180 step=1 id=pAngle><output id=pAngleV></output><button class=reset id=pAngleReset title="Follow the path">↺</button></div>
+    <div class=row><label title="How long its handles are: 0 turns a corner, 1 is the even curve, 2 a wide swing. The square knobs drag it too; C makes a corner">Handle</label><input type=range min=0 max=2 step=0.05 id=pHandle><output id=pHandleV></output><button class=reset id=pHandleReset title="The even curve">↺</button></div>`;
+  $('pHandle').addEventListener('pointerdown', snapshot);
+  $('pHandle').oninput = e => { const q = selPoint(); if (!q) return; q.t = Math.round((1 - e.target.value) * 100) / 100; refreshPoint(); drawUI(); };
+  $('pHandle').onchange = commit;
+  $('pHandleReset').onclick = () => { const q = selPoint(); if (!q) return; snapshot(); q.t = 0; refreshPoint(); commit(); drawUI(); };
   $('pScale').addEventListener('pointerdown', snapshot);
   $('pScale').oninput = e => { const q = selPoint(); if (!q) return; q.s = +e.target.value; refreshPoint(); drawUI(); };
   $('pScale').onchange = commit;
@@ -1382,19 +1994,20 @@ function buildInspector() {
   buildColours();
   buildSound();
 
-  s = section('View', '', '', $('viewPop'));
-  s.innerHTML += `<div class=chips><button class=chip id=vFrame>Screen frame</button><button class=chip id=vHandles>Handles</button></div>
+  s = section('View', '', 'kept in this browser', $('viewPop'));
+  s.innerHTML += `<div class=chips><button class=chip id=vFrame>Screen frame</button><button class=chip id=vHandles>Points</button><button class=chip id=vArrows title="Chevrons along the selected path, the way it runs">Direction</button></div>
     <div class=row style="margin-top:6px"><label>Dim image</label><input type=range min=0 max=0.9 step=0.05 id=vDim><output id=vDimV></output><span></span></div>
-    <div class=row><label>Line width</label><input type=range min=1 max=12 step=1 id=vLw><output id=vLwV></output><span></span></div>
-    <div class=row><label>Handle size</label><input type=range min=2 max=14 step=1 id=vDot><output id=vDotV></output><span></span></div>
-    <div class=row><label>Grab radius</label><input type=range min=3 max=40 step=1 id=vGrab><output id=vGrabV></output><span></span></div>`;
-  const bindView = (id, k, redraw) => { const e = $(id); e.value = S.view[k]; $(id + 'V').textContent = S.view[k]; e.oninput = () => { S.view[k] = +e.value; $(id + 'V').textContent = e.value; redraw(); }; };
-  bindView('vDim', 'dim', drawBase); bindView('vLw', 'lw', drawUI); bindView('vDot', 'dot', drawUI); bindView('vGrab', 'grab', () => {});
-  $('vFrame').onclick = () => { S.view.frame = !S.view.frame; refreshViewChips(); drawBase(); };
-  $('vHandles').onclick = () => { S.view.handles = !S.view.handles; refreshViewChips(); drawUI(); };
+    <div class=row><label>Line width</label><input type=range min=1 max=8 step=0.5 id=vLw><output id=vLwV></output><span></span></div>
+    <div class=row><label>Point size</label><input type=range min=2 max=14 step=1 id=vDot><output id=vDotV></output><span></span></div>
+    <div class=row><label>Grab radius</label><input type=range min=3 max=40 step=1 id=vGrab><output id=vGrabV></output><span></span></div>
+    <p class=note>Screen pixels, the same at any zoom. <b>-</b> and <b>=</b> resize the points.</p>`;
+  const bindView = (id, k, redraw) => { const e = $(id); e.value = S.view[k]; $(id + 'V').textContent = S.view[k]; e.oninput = () => { S.view[k] = +e.value; $(id + 'V').textContent = e.value; keepView(); redraw(); }; };
+  bindView('vDim', 'dim', drawBase); bindView('vLw', 'lw', paintUI); bindView('vDot', 'dot', paintUI); bindView('vGrab', 'grab', paintUI);
+  const viewChip = (id, k, redraw) => { $(id).onclick = () => { S.view[k] = !S.view[k]; keepView(); refreshViewChips(); redraw(); }; };
+  viewChip('vFrame', 'frame', drawBase); viewChip('vHandles', 'handles', paintUI); viewChip('vArrows', 'arrows', paintUI);
 
   s = section('Keys', '', '', $('keysPop'));
-  s.innerHTML += `<p class=note style="line-height:1.9"><b>V</b> add/move · <b>P</b> paint · <b>O</b> occluder · <b>[ ]</b> path · <b>Delete</b> point · <b>Esc</b> deselect<br><b>Ctrl Z</b> undo · <b>Ctrl Shift Z</b> redo · <b>Ctrl S</b> save · <b>0</b> fit · <b>Space</b> pause · wheel zoom · middle-drag pan</p>`;
+  s.innerHTML += `<p class=note style="line-height:1.9"><b>V</b> pen · <b>P</b> paint · <b>M</b> magnetic · <b>O</b> occluder · <b>[ ]</b> path<br>A click on the line inserts there · with the first point selected, clicks add before it · <b>Shift</b> adds anywhere · <b>Ctrl</b> lands on an edge · <b>Alt</b>-drag sets the angle<br><b>C</b> corner · <b>R</b> reverse · <b>Delete</b> point · <b>Enter</b> or <b>Esc</b> ends a trace · <b>Esc</b> deselects<br><b>Ctrl Z</b> undo · <b>Ctrl Shift Z</b> redo · <b>Ctrl S</b> save · <b>0</b> fit · <b>Space</b> pause · <b>- =</b> point size · wheel zoom · middle-drag pan</p>`;
 
   renderLayers(); refreshPoint(); syncFields(); refreshViewChips(); refreshPathChips(); styleNote();
 }
@@ -1438,13 +2051,21 @@ function refreshPathChips() {
 }
 // What a path edit changes: the selected path, or every one of them
 function targets() { return S.allPaths ? S.paths : [cp()]; }
-function refreshViewChips() { $('vFrame').setAttribute('aria-pressed', S.view.frame); $('vHandles').setAttribute('aria-pressed', S.view.handles); }
-function selPoint() { const L = activeList(); return !S.occEdit && L && S.sel >= 0 ? L[S.sel] : null; }
+function refreshViewChips() { for (const [id, k] of [['vFrame', 'frame'], ['vHandles', 'handles'], ['vArrows', 'arrows']]) $(id).setAttribute('aria-pressed', S.view[k]); }
+function selPoint() { const L = activeList(); return !S.occEdit && L && S.sel >= 0 ? L[S.sel] ?? null : null; }
 function refreshPoint() {
   const q = selPoint(), sec = $('pointSec'); if (!sec) return;
-  for (const id of ['pScale', 'pAngle']) $(id).disabled = !q;
+  for (const id of ['pScale', 'pAngle', 'pHandle']) $(id).disabled = !q;
   placePointPop();
-  if (q) { $('pScale').value = q.s; $('pScaleV').textContent = (+q.s).toFixed(2); $('pAngle').value = q.a ?? 0; $('pAngleV').textContent = q.a == null ? 'path' : q.a + '°'; }
+  if (!q) return;
+  $('pScale').value = q.s; $('pScaleV').textContent = (+q.s).toFixed(2); $('pAngle').value = q.a ?? 0; $('pAngleV').textContent = q.a == null ? 'path' : q.a + '°';
+  const h = 1 - (q.t || 0); $('pHandle').value = h; $('pHandleV').textContent = h <= 0 ? 'corner' : '×' + h.toFixed(2);
+}
+// Point size from the keys, mirrored on its slider
+function resizePoints(d) {
+  S.view.dot = clamp(S.view.dot + d, 2, 14); keepView();
+  if ($('vDot')) { $('vDot').value = S.view.dot; $('vDotV').textContent = S.view.dot; }
+  paintUI();
 }
 function renderLayers() {
   const pl = $('pathList'), ol = $('occList'), links = $('links'); if (!pl) return;
@@ -1497,20 +2118,29 @@ function movePath(d) {
 }
 
 // ---------------------------------------------------------------- tools
-function setTool(t) { S.tool = t; tools(); }
+function setTool(t) {
+  S.tool = t; tools();
+  // The edge map takes a moment on a large picture: read it now, not on the
+  // first click
+  if (t === 'magnet' && !LW) { toast('Reading the picture\'s edges…'); setTimeout(liveWire, 30); }
+}
 function tools() {
   $('toolSelect').setAttribute('aria-pressed', S.tool === 'select' && !S.occEdit);
   $('toolPaint').setAttribute('aria-pressed', S.tool === 'paint');
+  $('toolMag').setAttribute('aria-pressed', S.tool === 'magnet');
   $('toolOcc').setAttribute('aria-pressed', S.occEdit);
+  if (S.tool !== 'magnet') endTrace();
   status();
 }
 $('toolSelect').onclick = () => { S.occEdit = false; setTool('select'); renderLayers(); drawUI(); };
 $('toolPaint').onclick = () => setTool(S.tool === 'paint' ? 'select' : 'paint');
+$('toolMag').onclick = () => setTool(S.tool === 'magnet' ? 'select' : 'magnet');
 $('toolOcc').onclick = () => { if (!S.occ.length) { addOcc('skyline'); return; } S.occEdit = !S.occEdit; if (S.curOcc < 0) S.curOcc = 0; S.sel = -1; tools(); renderLayers(); drawUI(); };
 $('fit').onclick = fitView;
 $('play').onclick = () => { S.view.play = !S.view.play; $('play').setAttribute('aria-pressed', S.view.play); $('play').textContent = S.view.play ? '❚❚' : '▶'; startLoop(); };
 
 function setFigure(f, quiet) {
+  endTrace();
   if (!quiet) snapshot();
   S.fig = f; document.body.dataset.figure = f;
   document.querySelectorAll('#figure button').forEach(b => b.setAttribute('aria-selected', b.dataset.fig === f));
@@ -1524,59 +2154,165 @@ function setFigure(f, quiet) {
 }
 document.querySelectorAll('#figure button').forEach(b => b.onclick = () => setFigure(b.dataset.fig));
 
-// ---------------------------------------------------------------- snapping
-// Ramer-Douglas-Peucker: a painted stroke lands hundreds of points where a
-// dozen describe the same line
-function rdp(list, eps) {
-  if (list.length < 3) return list.slice();
-  const P = q => [q.x * base.width, q.y * base.height], keep = new Array(list.length).fill(false);
-  keep[0] = keep[list.length - 1] = true;
-  const stack = [[0, list.length - 1]];
-  while (stack.length) {
-    const [a, b] = stack.pop(); if (b - a < 2) continue;
-    const A = P(list[a]), B = P(list[b]), dx = B[0] - A[0], dy = B[1] - A[1], L = Math.hypot(dx, dy) || 1;
-    let worst = -1, wd = 0;
-    for (let i = a + 1; i < b; i++) { const C = P(list[i]), d = Math.abs(dy * C[0] - dx * C[1] + B[0] * A[1] - B[1] * A[0]) / L; if (d > wd) { wd = d; worst = i; } }
-    if (wd > eps && worst > 0) { keep[worst] = true; stack.push([a, worst], [worst, b]); }
-  }
-  return list.filter((_, i) => keep[i]);
+// ---------------------------------------------------------------- line tools
+// The picture as the edge tools read it, softened a pixel so texture reads
+// less like an edge, at most 2048 wide. Read once, on first use
+let FIELD = null, LW = null;
+function field() {
+  if (FIELD) return FIELD;
+  const W = Math.max(2, Math.min(2048, img.naturalWidth)), H = Math.max(2, Math.round(img.naturalHeight * W / img.naturalWidth));
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d', {willReadFrequently: true});
+  x.filter = 'blur(1px)'; x.drawImage(img, 0, 0, W, H);
+  FIELD = {W, H, px: x.getImageData(0, 0, W, H).data, grad: null};
+  return FIELD;
 }
-// Pull a rough line onto the image's own edge, inside a corridor around it:
-// the strongest edge in a wallpaper is usually its subject, not its horizon.
-// A shortest path through the corridor rather than a per-column maximum, which
-// alternates between two edges and comes out a comb
+function liveWire() { return LW || (LW = new Livewire(field())); }
+// Picture pixels per output pixel
+function fieldPerOut(F) { return scale() * F.W / base.width; }
+// Each point's place along a path, 0..1 by length
+function placesAlong(L) {
+  const d = dense(L), tot = d.acc[d.n - 1] || 1;
+  return L.map((_, i) => d.acc[i * PER] / tot);
+}
+// A path's scale and angle at place u, as its points blend them
+function attrsAt(L, at, u) {
+  let i = 0;
+  while (i < L.length - 2 && at[i + 1] < u) i++;
+  const a = L[i], b = L[i + 1], span = at[i + 1] - at[i], t = span > 0 ? clamp((u - at[i]) / span, 0, 1) : 0;
+  return {s: Math.round((a.s + (b.s - a.s) * t) * 100) / 100, a: a.a != null && b.a != null ? Math.round(lerpDeg(a.a, b.a, t)) : a.a ?? b.a ?? null, t: 0};
+}
+
+// Pull the selected line onto the strongest edge near it. A path keeps each
+// point's scale and angle where the line had them
 function snapActive() {
-  const q = activeList(); if (!q || q.length < 2) { toast('Draw a rough line across the edge first'); return; }
-  const W = Math.min(960, img.naturalWidth), H = Math.max(4, Math.round(img.naturalHeight * W / img.naturalWidth));
-  const o = document.createElement('canvas'); o.width = W; o.height = H;
-  const ox = o.getContext('2d', {willReadFrequently: true}); ox.drawImage(img, 0, 0, W, H);
-  const px = ox.getImageData(0, 0, W, H).data;
-  const lum = (x, y) => { const i = (y * W + x) * 4; return 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]; };
-  const edge = (x, y) => Math.abs(lum(x, y) - lum(x, Math.min(H - 1, y + 3)));
-  const sorted = q.slice().sort((a, b) => a.x - b.x);
-  const lo = Math.max(0, Math.round(sorted[0].x * W)), hi = Math.min(W - 1, Math.round(sorted[sorted.length - 1].x * W));
-  if (hi - lo < 2) { toast('The line is too short to snap'); return; }
-  const guide = cx => { const fx0 = cx / W; for (let i = 1; i < sorted.length; i++) if (fx0 <= sorted[i].x) { const a = sorted[i - 1], b = sorted[i]; return (a.y + (b.y - a.y) * (fx0 - a.x) / Math.max(b.x - a.x, 1e-6)) * H; } return sorted[sorted.length - 1].y * H; };
-  const R = +$('snapR').value, LAM = +$('snapLam').value, K = 3, cols = hi - lo + 1, span = 2 * R + 1;
-  const top = new Int32Array(cols), cost = new Float32Array(cols * span), back = new Int32Array(cols * span);
-  for (let i = 0; i < cols; i++) top[i] = Math.round(guide(lo + i)) - R;
-  for (let i = 0; i < cols; i++) for (let k = 0; k < span; k++) {
-    const y = top[i] + k, at = i * span + k;
-    if (y < 0 || y >= H) { cost[at] = 1e18; continue; }
-    const e = -edge(lo + i, y);
-    if (i === 0) { cost[at] = e; back[at] = k; continue; }
-    let best = 1e18, bi = k;
-    for (let d = -K; d <= K; d++) { const pk = y - top[i - 1] + d; if (pk < 0 || pk >= span) continue; const v = cost[(i - 1) * span + pk] + LAM * Math.abs(y - (top[i - 1] + pk)); if (v < best) { best = v; bi = pk; } }
-    cost[at] = (best >= 1e18 ? 0 : best) + e; back[at] = bi;
+  const L = activeList();
+  if (!L || L.length < 2) { toast('Draw a rough line along the edge first'); return; }
+  const F = field(), k = fieldPerOut(F), loop = S.occEdit && S.occ[S.curOcc]?.shape === 'closed';
+  let guide;
+  if (S.occEdit) guide = L.map(q => ({x: q.x * F.W - 0.5, y: q.y * F.H - 0.5}));
+  else {
+    const d = dense(L), sx = F.W / base.width, sy = F.H / base.height;
+    guide = Array.from({length: d.n}, (_, j) => ({x: d.x[j] * sx - 0.5, y: d.y[j] * sy - 0.5}));
   }
-  let k = 0; for (let j = 1; j < span; j++) if (cost[(cols - 1) * span + j] < cost[(cols - 1) * span + k]) k = j;
-  const ys = new Array(cols); for (let i = cols - 1; i >= 0; i--) { ys[i] = top[i] + k; k = back[i * span + k]; }
-  const sub = ys.map((y, i) => { if (y < 1 || y >= H - 1) return y; const a = edge(lo + i, y - 1), b = edge(lo + i, y), c = edge(lo + i, y + 1), den = a - 2 * b + c; return Math.abs(den) < 1e-6 ? y : y + clamp(0.5 * (a - c) / den, -1, 1); });
-  const sm = sub.map((_, i) => { let t = 0, n = 0; for (let j = Math.max(0, i - 2); j <= Math.min(sub.length - 1, i + 2); j++) { t += sub[j]; n++; } return t / n; });
-  let traced = rdp(sm.map((y, i) => ({x: (lo + i) / (W - 1), y: (y + 1.5) / H, s: 1, a: null})), 1.5);
-  if (S.occEdit) traced = traced.map(p => ({x: p.x, y: p.y}));
-  else for (const t of traced) { let best = q[0]; for (const p of q) if (Math.abs(p.x - t.x) < Math.abs(best.x - t.x)) best = p; t.s = best.s ?? 1; t.a = best.a ?? null; }
-  snapshot(); q.splice(0, q.length, ...traced); S.sel = -1; commit(); drawUI();
+  const res = snapPolyline(F, guide, loop, clamp(Math.round(S.view.reach * k), 2, 60), S.view.stiff * 0.03);
+  if (!res) { toast('No edge near the line to snap to'); return; }
+  const eps = Math.max(0.4, S.view.tol * k), keep = S.occEdit ? rdpIdx(res, eps) : fitSpline(res, eps), at = S.occEdit ? null : placesAlong(L);
+  const out = keep.map(i => {
+    const r = res[i], q = {x: clamp((r.x + 0.5) / F.W, 0, 1), y: clamp((r.y + 0.5) / F.H, 0, 1)};
+    return S.occEdit ? q : Object.assign(q, attrsAt(L, at, r.u));
+  });
+  snapshot(); L.splice(0, L.length, ...out); S.sel = -1; commit(); drawUI();
+  toast(`On the edge, ${out.length} points`);
+}
+// Drop the points the line keeps its shape without
+function thinActive() {
+  const L = activeList();
+  if (!L || L.length < 3) return;
+  const W = base.width, H = base.height, P = L.map(q => ({x: q.x * W, y: q.y * H, t: q.t || 0}));
+  const keep = S.occEdit ? rdpIdx(P, S.view.tol * scale()) : fitSpline(P, S.view.tol * scale());
+  if (keep.length === L.length) { toast('Every point is needed at this tolerance'); return; }
+  snapshot(); const kept = keep.map(i => L[i]); L.splice(0, L.length, ...kept); S.sel = -1; commit(); drawUI();
+  toast(`${kept.length} points left`);
+}
+// Run the selected line the other way. A path's first bar moves to the other
+// end; flip and the angles turn with it, so the bars keep their side
+function reverseActive() {
+  const L = activeList();
+  if (!L || L.length < 2) return;
+  snapshot(); L.reverse();
+  if (!S.occEdit && !cp().up) { cp().fl = !cp().fl; for (const q of L) if (q.a != null) q.a = wrapDeg(q.a + 180); }
+  if (S.sel >= 0) S.sel = L.length - 1 - S.sel;
+  commit(); refreshPathChips(); refreshPoint(); drawUI();
+}
+// This path and the next become one, joined at their nearest ends. It keeps
+// the first one's settings, and shares the curve's count
+function joinPath() {
+  if (S.paths.length < 2) { toast('There is no other path to join'); return; }
+  const j = S.cur + 1 < S.paths.length ? S.cur + 1 : S.cur - 1, A = cp(), B = S.paths[j];
+  if (!A.pts.length || !B.pts.length) { toast('Both paths need points to join'); return; }
+  const W = base.width, H = base.height, gap = (p, q) => Math.hypot((p.x - q.x) * W, (p.y - q.y) * H);
+  const a0 = A.pts[0], a1 = A.pts[A.pts.length - 1], b0 = B.pts[0], b1 = B.pts[B.pts.length - 1];
+  const [, before, turn] = [[gap(a1, b0), false, false], [gap(a1, b1), false, true], [gap(a0, b1), true, false], [gap(a0, b0), true, true]]
+    .reduce((m, o) => o[0] < m[0] ? o : m);
+  snapshot();
+  const more = turn ? B.pts.slice().reverse() : B.pts;
+  A.pts = before ? more.concat(A.pts) : A.pts.concat(more);
+  A.bars = null;
+  S.paths.splice(j, 1); S.cur = S.paths.indexOf(A); S.sel = -1;
+  commit(); renderLayers(); syncFields(); refreshPathChips(); drawUI();
+}
+
+// The magnetic trace: the route from the anchor to the pointer runs along the
+// picture's edges, and a click fixes it into the line and anchors there
+let traceSlice = 0;
+function toField(p) { const F = field(); return [clamp(p.x * F.W - 0.5, 0, F.W - 1), clamp(p.y * F.H - 0.5, 0, F.H - 1)]; }
+// The pixel a click means: the strongest edge right beside it
+function traceTarget(p) {
+  const F = field(), [x, y] = toField(p), [ex, ey] = edgeNearF(F, x, y, 3);
+  return liveWire().index(ex, ey);
+}
+function beginTrace(head) {
+  const L = activeList(), [x, y] = toField(L[head ? 0 : L.length - 1]);
+  liveWire().start(x, y);
+  S.trace = {list: L, head, route: null, to: -1};
+  status(); requestPaint();
+}
+function endTrace() {
+  if (!S.trace) return;
+  S.trace = null; clearTimeout(traceSlice); traceSlice = 0;
+  status(); requestPaint();
+}
+// Grow the route toward p a slice at a time, input handled between slices,
+// so a far pointer never stalls the page
+function traceTo(p) {
+  if (S.trace.list !== activeList()) { endTrace(); return; }
+  const lw = liveWire(), to = traceTarget(p);
+  if (to === S.trace.to) return;
+  S.trace.to = to; clearTimeout(traceSlice);
+  const grow = () => {
+    traceSlice = 0;
+    if (!S.trace || S.trace.to !== to) return;
+    if (lw.grow(to, 100000)) { S.trace.route = lw.route(to); requestPaint(); }
+    else traceSlice = setTimeout(grow, 0);
+  };
+  grow();
+}
+// A click starts from the end it is on, or carries the line on from its
+// active end; an empty line starts where the click is
+function magnetDown(p) {
+  const L = activeList();
+  if (!S.trace || S.trace.list !== L) {
+    endTrace();
+    if (!L.length) { snapshot(); L.push(pt(edgeNear(p))); S.sel = 0; commit(); drawUI(); beginTrace(false); return; }
+    const n = nearest(p, L);
+    if (n === 0 || n === L.length - 1) { S.sel = n; beginTrace(n === 0 && L.length > 1); drawUI(); return; }
+    beginTrace(S.sel === 0 && L.length > 1);
+  }
+  traceCommit(p);
+}
+// Fix the route to p into the line, then carry on from p
+function traceCommit(p) {
+  const F = field(), lw = liveWire(), to = traceTarget(p), T = S.trace, L = T.list;
+  lw.grow(to, Infinity);
+  const route = lw.route(to);
+  if (route.length < 2) return;
+  const sm = smoothPts(route.map(v => ({x: v % F.W, y: Math.floor(v / F.W)})), 3, false);
+  const eps = Math.max(0.4, S.view.tol * fieldPerOut(F)), keep = S.occEdit ? rdpIdx(sm, eps) : fitSpline(sm, eps);
+  const end = L[T.head ? 0 : L.length - 1];
+  const add = keep.slice(1).map(i => pt({x: (sm[i].x + 0.5) / F.W, y: (sm[i].y + 0.5) / F.H}, end));
+  snapshot();
+  if (T.head) L.unshift(...add.reverse()); else L.push(...add);
+  S.sel = T.head ? 0 : L.length - 1;
+  commit(); drawUI();
+  lw.start(to % F.W, Math.floor(to / F.W)); T.route = null; T.to = -1;
+}
+// Backspace mid-trace takes back the last stretch and carries on from there
+function traceBack() {
+  const head = S.trace.head;
+  endTrace(); undo();
+  const L = activeList();
+  if (L && L.length) { S.sel = head ? 0 : L.length - 1; beginTrace(head && L.length > 1); drawUI(); }
 }
 
 // ---------------------------------------------------------------- reveal
@@ -1665,7 +2401,7 @@ function payload() {
   const drawn = S.paths.filter(p => p.pts.length >= 2);
   if (drawn.length) {
     const c = {...(W.curve || {})};
-    for (const k of ['points', 'occlude', 'flip', 'upright']) delete c[k];
+    for (const k of ['points', 'tension', 'occlude', 'flip', 'upright']) delete c[k];
     c.bars = isNum(S.curve.bars) ? S.curve.bars : undefined;
     c.fit = S.curve.fit === 'stretch' ? 'stretch' : undefined;
     c.height = S.curve.height; c.width = S.curve.width;
@@ -1674,6 +2410,7 @@ function payload() {
     if (!c.occluder.length) delete c.occluder;
     c.path = drawn.map(P => prune({
       points: P.pts.map(p => { const v = [r4(p.x), r4(p.y), Math.round(p.s * 100) / 100]; if (p.a != null) v.push(Math.round(p.a)); return v; }),
+      tension: P.pts.some(p => p.t) ? P.pts.map(p => Math.round((p.t || 0) * 100) / 100) : undefined,
       bars: P.bars ?? undefined, height: P.height ?? undefined, width: P.width ?? undefined,
       upright: P.up || undefined, flip: P.fl || undefined,
       cut_by: P.cut === null ? undefined : P.cut.filter(n => names.has(n)),
@@ -1727,8 +2464,15 @@ function status() {
   let hint = '';
   if (S.fig === 'bars') hint = 'Drag the band to move it, its sides to resize, the dashed edge to set the height';
   else if (S.fig === 'circle') hint = 'Drag the circle to place it, the rim to resize it';
-  else if (S.occEdit) hint = S.curOcc >= 0 ? `Editing ${S.occ[S.curOcc]?.name}: click adds, drag moves, right-click deletes` : 'Add an occluder in Layers';
-  else hint = S.tool === 'paint' ? 'Paint along the ridge; Thin points tidies it afterwards' : 'Click adds a point, drag moves one, right-click deletes, alt-drag sets its angle';
+  else if (S.trace) hint = 'Click fixes the trace and carries on · Enter or a double-click ends it · Backspace takes back a stretch';
+  else {
+    const L = activeList(), what = S.occEdit && L ? `${S.occ[S.curOcc].name} · ` : '';
+    hint = !L ? 'Add an occluder in Layers'
+      : S.tool === 'magnet' ? `${what}Click an end of the line, or anywhere to carry it on along the picture's edges`
+      : S.tool === 'paint' ? `${what}Paint from an end of the line; the stroke is thinned when you let go`
+      : S.sel === 0 && L.length > 1 ? `${what}Clicks add before the first point · Esc to add after the last again`
+      : `${what}Click adds after the last point, on the line inserts one · select the first point to add before it · right-click deletes`;
+  }
   if (S.off) hint = 'cavawall is off on this wallpaper: no bars and no cava. The figure is kept for when it is back on';
   $('hint').textContent = hint;
   const {w, h} = S.out;
@@ -1819,11 +2563,26 @@ addEventListener('keydown', e => {
   switch (e.key) {
     case 'v': case 'V': S.occEdit = false; setTool('select'); renderLayers(); drawUI(); break;
     case 'p': case 'P': if (S.fig === 'curve') setTool(S.tool === 'paint' ? 'select' : 'paint'); break;
+    case 'm': case 'M': if (S.fig === 'curve') setTool(S.tool === 'magnet' ? 'select' : 'magnet'); break;
     case 'o': case 'O': if (S.fig === 'curve') $('toolOcc').click(); break;
+    case 'r': case 'R': if (S.fig === 'curve') reverseActive(); break;
+    case 'c': case 'C': {
+      const q = S.fig === 'curve' ? selPoint() : null;
+      if (q) { snapshot(); q.t = (q.t || 0) >= 0.5 ? 0 : 1; commit(); refreshPoint(); drawUI(); }
+      break;
+    }
+    case '-': resizePoints(-1); break;
+    case '=': case '+': resizePoints(1); break;
+    case 'Enter': if (!S.trace) return; e.preventDefault(); endTrace(); break;
     case '[': if (S.fig === 'curve') { S.cur = (S.cur + S.paths.length - 1) % S.paths.length; S.occEdit = false; S.sel = -1; renderLayers(); syncFields(); refreshPathChips(); drawUI(); } break;
     case ']': if (S.fig === 'curve') { S.cur = (S.cur + 1) % S.paths.length; S.occEdit = false; S.sel = -1; renderLayers(); syncFields(); refreshPathChips(); drawUI(); } break;
-    case 'Delete': case 'Backspace': { const L = activeList(); if (S.fig === 'curve' && L && S.sel >= 0) { snapshot(); L.splice(S.sel, 1); S.sel = -1; commit(); refreshPoint(); drawUI(); } break; }
-    case 'Escape': S.sel = -1; $('viewPop').hidden = $('keysPop').hidden = true; refreshPoint(); drawUI(); break;
+    case 'Delete': case 'Backspace': {
+      if (S.trace) { traceBack(); break; }
+      const L = activeList();
+      if (S.fig === 'curve' && L && S.sel >= 0) { snapshot(); L.splice(S.sel, 1); S.sel = -1; commit(); refreshPoint(); drawUI(); }
+      break;
+    }
+    case 'Escape': if (S.trace) { endTrace(); break; } S.sel = -1; $('viewPop').hidden = $('keysPop').hidden = true; refreshPoint(); drawUI(); break;
     case '?': togglePop('keysPop', 'keysBtn'); break;
     case '0': fitView(); break;
     case ' ': e.preventDefault(); $('play').click(); break;
