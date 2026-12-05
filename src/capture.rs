@@ -38,27 +38,32 @@ impl Queue {
     }
 
     /// Raw s16le stereo in. Frames that would overflow it clear it first, as
-    /// cava's input does: what a stalled reader left is stale anyway
+    /// cava's input does: what a stalled reader left is stale anyway. A burst
+    /// longer than the whole queue keeps its newest
     pub fn push(&mut self, bytes: &[u8]) {
         let (frames, _) = bytes.as_chunks::<4>();
+        self.arrived += frames.len() as u64;
+        let skip = frames.len().saturating_sub(self.cap);
+        let frames = &frames[skip..];
+        self.dropped += skip as u64;
         if self.frames.len() + frames.len() > self.cap {
             self.dropped += self.frames.len() as u64;
             self.frames.clear();
         }
-        self.arrived += frames.len() as u64;
-        let room = self.cap - self.frames.len();
-        self.frames.extend(frames.iter().take(room).map(|b| [i16::from_le_bytes([b[0], b[1]]), i16::from_le_bytes([b[2], b[3]])]));
+        self.frames.extend(frames.iter().map(|b| [i16::from_le_bytes([b[0], b[1]]), i16::from_le_bytes([b[2], b[3]])]));
     }
 }
 
+/// Fields drop top to bottom: the listeners unhook first, from objects that
+/// must still exist then, and the loop under everything goes last
 pub struct Capture {
-    main_loop: pw::main_loop::MainLoopRc,
-    _context: pw::context::ContextRc,
-    _core: pw::core::CoreRc,
-    stream: pw::stream::StreamRc,
     _listener: pw::stream::StreamListener<()>,
     /// Watched only when capturing a sink's monitor
     playback: Option<Playback>,
+    stream: pw::stream::StreamRc,
+    _core: pw::core::CoreRc,
+    _context: pw::context::ContextRc,
+    main_loop: pw::main_loop::MainLoopRc,
 }
 
 /// A node watched for its state. The listener goes first: it unhooks from
@@ -272,6 +277,9 @@ mod tests {
         q.push(&[8, 0, 9, 0]);
         assert_eq!(q.frames, [[8, 9]]);
         assert_eq!(q.dropped, 3);
+        q.push(&[1, 0, 1, 0, 2, 0, 2, 0, 3, 0, 3, 0, 4, 0, 4, 0, 5, 0, 5, 0]);
+        assert_eq!(q.frames, [[3, 3], [4, 4], [5, 5]], "a burst past the queue keeps its newest");
+        assert_eq!(q.dropped, 3 + 2 + 1, "its oldest two, and the one queued before it");
     }
 }
 
