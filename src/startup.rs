@@ -626,11 +626,22 @@ pub(crate) fn run() {
     let shader_program = build_program(mode, &defines);
     // On Hyprland with the plugin loaded, it draws and this surface is never
     // shown; the program stays built, so the surface can take over
-    let link = (config.general.plugin != Some(false))
-        .then(|| hypr::socket_dir().map(|d| d.join(".cavawall.sock")))
-        .flatten()
-        .filter(|path| path.exists())
-        .and_then(|path| plugin::Link::connect(&path).inspect_err(|e| say!("the Hyprland plugin will not answer ({e}); drawing on the surface")).ok());
+    let plugin_socket = plugin::socket_path();
+    let plugin_off = if config.general.plugin == Some(false) {
+        Some("[general] plugin = false")
+    } else if std::env::var_os("CAVAWALL_PLUGIN").is_some_and(|v| v == "0") {
+        Some("CAVAWALL_PLUGIN=0")
+    } else {
+        None
+    };
+    let (link, plugin_presence) = match (plugin_off, &plugin_socket) {
+        (Some(why), _) => (None, plugin::Presence::Off(why)),
+        (None, None) => (None, plugin::Presence::Elsewhere),
+        (None, Some(socket)) => plugin::open(socket),
+    };
+    if let plugin::Presence::Refused(e) = &plugin_presence {
+        say!("the Hyprland plugin will not answer ({e}); drawing on the surface");
+    }
     let es_sources = link.as_ref().map(|_| {
         say!("drawing through the Hyprland plugin");
         let (vertex, fragment) = shader_sources(mode);
@@ -658,9 +669,9 @@ pub(crate) fn run() {
         say!("{} paths draw in palettes of their own", palettes.len() - 1);
     }
     let buffer_data = gradient_buffer(&initial_rgba);
-    // One watch over all three files, so a frame costs one read. They are
-    // acted on differently: a palette is re-uploaded in place, a bar count or
-    // a wallpaper re-execs
+    // One watch over all three files and the plugin's socket, so a frame
+    // costs one read. A palette is re-uploaded in place; a bar count, a
+    // wallpaper or the plugin loading re-execs
     //
     // The wallpaper is watched whenever any wallpaper has settings of its own,
     // whatever this one draws: a per-wallpaper file can pick the figure, so
@@ -669,6 +680,7 @@ pub(crate) fn run() {
         follow_colors,
         bars_follow_shell,
         !legacy_curves.is_empty() || any_wallpaper_settings(&config_dir),
+        plugin_socket.as_deref().filter(|_| plugin_off.is_none()),
     );
 
     // Sized from the bar count, which cannot change without a re-exec, so both
@@ -1048,6 +1060,8 @@ pub(crate) fn run() {
         compositor_armed: false,
         audio_paused: false,
         link,
+        plugin_presence,
+        plugin_socket,
         es_sources,
         unanswered: 0,
         stalled: false,

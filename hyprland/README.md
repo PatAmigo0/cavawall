@@ -4,9 +4,12 @@
 |---|---|
 | `hyprpm add <this repository>`, `hyprpm enable cavawall` | `make`, then `hyprctl plugin load $PWD/cavawall.so` |
 
-cavawall finds the plugin by its socket when it starts, and draws on its own
-surface when there is none or the plugin goes away (`general.plugin = false`
-keeps the surface regardless). `cavawall status` says which: `presenter`.
+cavawall connects when the plugin's socket appears, whether at its own start
+or later, and draws on its own surface while there is none or after the
+plugin goes away (`general.plugin = false` keeps the surface regardless).
+`cavawall status` says which and why: `presenter`, `plugin`, and
+`plugin_file`, the file Hyprland loaded, marked when it has been rebuilt
+since.
 
 On Hyprland, cavawall can hand its drawing to this plugin. cavawall keeps
 capture, analysis and placement; the plugin runs the program cavawall sends
@@ -21,7 +24,9 @@ socket to `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.cavawall.sock`
 and sends one `MSG_SETUP` with two descriptors attached: a memfd holding
 everything (shader sources, uniforms, storage buffers, textures, a ring of
 height slots) and an eventfd it writes after each frame. A new setup
-replaces the old; closing the socket clears the bars.
+replaces the old; closing the socket clears the bars. The plugin closes it
+when it refuses a setup or cannot build it, and cavawall goes back to its
+surface.
 
 - Shaders are GLSL ES 3.20. Attribute 0 is the unit quad
   `[0,1, 1,1, 0,0, 1,0]` and attribute 1 one normalised u16 height per

@@ -50,7 +50,9 @@ so the session's cavawall is never touched - and its sound from
 and the real analysis makes the frames, loud and moving on demand
 (`touch $SILENT` makes them silent, to test parking). `TEST_AUDIO=live` runs
 it on live PipeWire instead. The command runs with `PID`, `CTL`
-(cavawall aimed at the test socket) and `SILENT` set.
+(cavawall aimed at the test socket) and `SILENT` set. **The Hyprland plugin
+stays off (`CAVAWALL_PLUGIN=0`) unless `TEST_PLUGIN=1`**: it serves one
+cavawall, and a test instance would take it from the session's.
 
 The EXIT/INT/TERM trap stops the instance, the fake audio and the command, and
 removes the runtime dir, however the command ends. **This matters because a
@@ -225,7 +227,8 @@ read `gl_FragCoord` directly). After touching a shader or the scene, test
 in a nested Hyprland, never the session's: `Hyprland -c <empty file>` opens
 one in a window (0.57 reads configs as Lua), `hyprctl -i <sig> plugin load`
 loads the plugin there, and a test instance run with that instance's
-`WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE` draws through it. Kill
+`WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE` and `TEST_PLUGIN=1`
+draws through it, switching over when the plugin loads. Kill
 the nested compositor by its own PID, never by name.
 
 ## Before calling it done

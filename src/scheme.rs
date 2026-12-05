@@ -117,7 +117,8 @@ pub fn bar_count() -> Option<u32> {
     }
 }
 
-/// A non-blocking inotify watch over both files cavawall follows
+/// A non-blocking inotify watch over the files cavawall follows, and the
+/// Hyprland plugin's socket appearing
 ///
 /// One inotify instance carries every watch descriptor, so a frame costs one
 /// `read` returning EAGAIN. Non-blocking: this is polled from the render loop
@@ -127,9 +128,11 @@ pub struct Watch {
     scheme_wd: i32,
     shell_wd: i32,
     wallpaper_wd: i32,
+    plugin_wd: i32,
     /// The one file in the wallpaper directory that matters; None when any
     /// change there does (swww's cache)
     wallpaper_name: Option<String>,
+    plugin_name: Vec<u8>,
     /// Owned, not a local in `take`: that runs once per frame and a
     /// zero-initialised 4 KiB local is a 4 KiB memset each time
     buf: Box<EventBuf>,
@@ -144,6 +147,8 @@ pub struct Changed {
     pub scheme: bool,
     pub shell: bool,
     pub wallpaper: bool,
+    /// The plugin's socket was made: it has just loaded
+    pub plugin: bool,
 }
 
 /// Backing store for the inotify queue, with its alignment pinned
@@ -161,10 +166,11 @@ impl Watch {
     /// the config file said
     ///
     /// Directories are watched rather than the files themselves, so a name
-    /// check is still needed on each event; see `take`.
+    /// check is still needed on each event; see `take`. `plugin` is the
+    /// socket path the Hyprland plugin binds when it loads
     #[must_use]
-    pub fn new(scheme: bool, shell: bool, wallpaper: bool) -> Option<Self> {
-        if !scheme && !shell && !wallpaper {
+    pub fn new(scheme: bool, shell: bool, wallpaper: bool, plugin: Option<&Path>) -> Option<Self> {
+        if !scheme && !shell && !wallpaper && plugin.is_none() {
             return None;
         }
         let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
@@ -176,20 +182,30 @@ impl Watch {
             scheme_wd: -1,
             shell_wd: -1,
             wallpaper_wd: -1,
+            plugin_wd: -1,
             wallpaper_name: None,
+            plugin_name: Vec::new(),
             buf: Box::new(EventBuf([0; 4096])),
         };
+        // IN_MOVED_TO as well as IN_CLOSE_WRITE: a write-then-rename produces
+        // only the former, and which one a writer uses is not ours to decide
+        let written = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO;
         if scheme && let Some(dir) = palette().parent() {
-            w.scheme_wd = w.add(dir);
+            w.scheme_wd = w.add(dir, written);
         }
         if shell {
-            w.shell_wd = w.add(shell_dir());
+            w.shell_wd = w.add(shell_dir(), written);
         }
         if wallpaper && let Some((dir, name)) = crate::wallpaper::watch_target() {
-            w.wallpaper_wd = w.add(&dir);
+            w.wallpaper_wd = w.add(&dir, written);
             w.wallpaper_name = name;
         }
-        if w.scheme_wd < 0 && w.shell_wd < 0 && w.wallpaper_wd < 0 {
+        // A socket is never written, only made: bind creates it
+        if let Some((dir, name)) = plugin.and_then(|p| Some((p.parent()?, p.file_name()?))) {
+            w.plugin_wd = w.add(dir, libc::IN_CREATE);
+            w.plugin_name = name.as_bytes().to_vec();
+        }
+        if w.scheme_wd < 0 && w.shell_wd < 0 && w.wallpaper_wd < 0 && w.plugin_wd < 0 {
             return None; // Drop closes the fd
         }
         Some(w)
@@ -206,16 +222,13 @@ impl Watch {
     }
 
     /// -1 if the directory is missing or the watch could not be added
-    fn add(&self, dir: &Path) -> i32 {
+    fn add(&self, dir: &Path, mask: u32) -> i32 {
         if !dir.is_dir() {
             return -1;
         }
         let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
             return -1;
         };
-        // IN_MOVED_TO as well as IN_CLOSE_WRITE: a write-then-rename produces
-        // only the former, and which one a writer uses is not ours to decide
-        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO;
         unsafe { libc::inotify_add_watch(self.fd, path.as_ptr(), mask) }
     }
 
@@ -226,8 +239,9 @@ impl Watch {
     /// re-upload the same palette twice
     pub fn take(&mut self) -> Changed {
         const HDR: usize = std::mem::size_of::<libc::inotify_event>();
-        let (scheme_wd, shell_wd, wallpaper_wd) =
-            (self.scheme_wd, self.shell_wd, self.wallpaper_wd);
+        let (scheme_wd, shell_wd, wallpaper_wd, plugin_wd) =
+            (self.scheme_wd, self.shell_wd, self.wallpaper_wd, self.plugin_wd);
+        let plugin_name = self.plugin_name.as_slice();
         let palette_name = palette().file_name().map(std::ffi::OsStr::as_bytes).unwrap_or_default();
         let wallpaper_name = self.wallpaper_name.as_deref().map(str::as_bytes);
         let buf = &mut self.buf.0;
@@ -264,6 +278,9 @@ impl Watch {
                     if ev.wd == wallpaper_wd && wallpaper_name.is_none_or(|w| name == w) {
                         hit.wallpaper = true;
                     }
+                    if ev.wd == plugin_wd && name == plugin_name {
+                        hit.plugin = true;
+                    }
                 }
                 off = start + ev.len as usize;
             }
@@ -279,7 +296,22 @@ impl Drop for Watch {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_palette;
+    use super::{parse_palette, Watch};
+
+    /// Binding a socket makes the file: that is the plugin loading
+    #[test]
+    fn the_plugin_socket_appearing_is_seen() {
+        let dir = std::env::temp_dir().join(format!("cavawall-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join(".cavawall.sock");
+        let mut watch = Watch::new(false, false, false, Some(&socket)).expect("inotify");
+        std::fs::write(dir.join("hyprland.log"), "x").unwrap();
+        assert!(!watch.take().plugin, "another file");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(watch.take().plugin);
+        assert!(!watch.take().plugin, "drained");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn caelestia_roles_come_from_colours() {

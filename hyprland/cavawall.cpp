@@ -56,6 +56,8 @@ namespace {
     wl_event_source*    g_listenSource = nullptr;
     std::string         g_path;
     SClient             g_client;
+    // Counts connections, so a close queued for one never reaches the next
+    uintptr_t           g_generation = 0;
     // GL objects of a client that left, deleted on the next draw
     std::vector<GLuint> g_deadPrograms, g_deadBuffers, g_deadTextures, g_deadVaos;
     CHyprSignalListener g_render;
@@ -285,6 +287,15 @@ namespace {
             if (!build()) {
                 retire();
                 c.built = true; // a setup that does not build is not tried every frame
+                Log::logger->log(Log::ERR, "[cavawall] the scene did not build; cavawall draws on its own surface");
+                // Not mid-frame: the close damages and removes event sources
+                wl_event_loop_add_idle(
+                    g_pCompositor->m_wlEventLoop,
+                    [](void* generation) {
+                        if (reinterpret_cast<uintptr_t>(generation) == g_generation && g_client.socket >= 0)
+                            disconnect();
+                    },
+                    reinterpret_cast<void*>(g_generation));
                 return;
             }
         }
@@ -420,7 +431,11 @@ namespace {
         for (size_t i = 2; i < fds.size(); i++)
             close(fds[i]);
         if (map == MAP_FAILED || c.setup.version != cava::VERSION) {
-            Log::logger->log(Log::ERR, std::format("[cavawall] setup refused: version {} or no memory", c.setup.version));
+            Log::logger->log(Log::ERR, std::format("[cavawall] setup refused: version {} or no memory; cavawall draws on its own surface", c.setup.version));
+            if (map != MAP_FAILED)
+                munmap(map, st.st_size);
+            // Closing is how cavawall hears no: it goes back to its surface
+            disconnect();
             return;
         }
         c.shm     = static_cast<const uint8_t*>(map);
@@ -474,6 +489,7 @@ namespace {
         // One cavawall at a time: a new one replaces the old
         if (g_client.socket >= 0)
             disconnect();
+        g_generation++;
         g_client.socket       = client;
         g_client.socketSource = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, client, WL_EVENT_READABLE, onClient, nullptr);
         return 0;

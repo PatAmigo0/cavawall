@@ -18,7 +18,9 @@
 # TEST_ENV adds environment, e.g. TEST_ENV=CAVAWALL_DEBUG=1; the log is
 # $RT/log, printed on exit when TEST_LOG=1; TEST_AUDIO=live captures from
 # PipeWire instead of the fake audio; TEST_WRAP runs the instance under a
-# tool, e.g. TEST_WRAP="strace -fc -o /tmp/calls"
+# tool, e.g. TEST_WRAP="strace -fc -o /tmp/calls". The Hyprland plugin stays
+# off unless TEST_PLUGIN=1: it serves one cavawall, and a test instance
+# connecting to it would take it from the session's
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 bin=${CAVAWALL_BIN:-$here/../target/release/cavawall}
@@ -56,8 +58,10 @@ else
     FAKE_AUDIO_SILENT="$SILENT" "$here/fake-audio" "$RT/pcm" &
     FAKE=$!
 fi
+plugin=CAVAWALL_PLUGIN=0
+[ "${TEST_PLUGIN:-0}" = 1 ] && plugin=CAVAWALL_PLUGIN=1
 env XDG_RUNTIME_DIR="$RT" CAVAWALL_LOG_DIR="$RT/state" CAVAWALL_HYPR_RUNTIME="${XDG_RUNTIME_DIR:-}" WAYLAND_DISPLAY="$display" \
-    $pcm ${TEST_ENV:-} setsid ${TEST_WRAP:-} "$bin" --config "$cfg" >"$RT/log" 2>&1 </dev/null &
+    $plugin $pcm ${TEST_ENV:-} setsid ${TEST_WRAP:-} "$bin" --config "$cfg" >"$RT/log" 2>&1 </dev/null &
 sleep "${WARMUP:-2}"
 PID=$(pgrep -f "^$bin --config $cfg$" | head -1)
 export PID

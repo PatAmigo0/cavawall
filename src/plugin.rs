@@ -9,6 +9,7 @@
 use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const VERSION: u32 = 1;
@@ -21,6 +22,84 @@ const T_R16UI: u32 = 1;
 const T_RGBA8: u32 = 2;
 /// Height slots in the ring: the plugin reads the newest while the next fills
 const SLOTS: u32 = 3;
+/// The plugin's file name, as Hyprland maps it
+const FILE: &str = "cavawall.so";
+
+/// Where the plugin listens once loaded, beside Hyprland's own sockets. None
+/// away from Hyprland
+pub fn socket_path() -> Option<PathBuf> {
+    crate::hypr::socket_dir().map(|d| d.join(".cavawall.sock"))
+}
+
+/// Whether frames go through the plugin, and why not when they do not
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Presence {
+    /// Turned off, by the setting named
+    Off(&'static str),
+    /// Not under Hyprland
+    Elsewhere,
+    /// Hyprland has not loaded it
+    Absent,
+    /// The socket is there, and connecting to it failed
+    Refused(String),
+    /// Connected, to the plugin in this Hyprland process
+    Connected { hyprland: Option<i32> },
+    /// The plugin closed the connection: unloaded, or it turned the scene down
+    Closed,
+}
+
+impl Presence {
+    /// For `status`. The socket is looked at now, as it may have come or
+    /// gone since
+    pub fn describe(&self, socket: Option<&Path>) -> String {
+        let there = socket.is_some_and(Path::exists);
+        match self {
+            Self::Off(why) => format!("off ({why})"),
+            Self::Elsewhere => "not on Hyprland".to_owned(),
+            Self::Absent if there => "loaded since cavawall started; it switches on the next start".to_owned(),
+            Self::Absent => "not loaded".to_owned(),
+            Self::Refused(e) => format!("not answering ({e})"),
+            Self::Connected { .. } => "drawing".to_owned(),
+            Self::Closed if there => {
+                let log = socket.and_then(Path::parent).map(|d| d.join("hyprland.log"));
+                format!("closed the connection; {} says why", log.map_or_else(|| "Hyprland's log".to_owned(), |l| l.display().to_string()))
+            }
+            Self::Closed => "unloaded".to_owned(),
+        }
+    }
+}
+
+/// Connect to the plugin, when Hyprland has it loaded
+pub fn open(socket: &Path) -> (Option<Link>, Presence) {
+    if !socket.exists() {
+        return (None, Presence::Absent);
+    }
+    match Link::connect(socket) {
+        Ok(link) => {
+            let hyprland = link.peer();
+            (Some(link), Presence::Connected { hyprland })
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (None, Presence::Absent),
+        Err(e) => (None, Presence::Refused(e.to_string())),
+    }
+}
+
+/// The plugin's file as Hyprland mapped it, read from its memory map, and
+/// whether that file has been replaced on disk since it loaded
+pub fn loaded_file(hyprland: i32) -> Option<(String, bool)> {
+    find_mapped(&std::fs::read_to_string(format!("/proc/{hyprland}/maps")).ok()?)
+}
+
+/// The plugin's line in a `/proc/<pid>/maps`, whose path is everything from
+/// the first slash
+fn find_mapped(maps: &str) -> Option<(String, bool)> {
+    maps.lines().find_map(|line| {
+        let path = &line[line.find('/')?..];
+        let file = path.strip_suffix(" (deleted)");
+        let name = Path::new(file.unwrap_or(path)).file_name()?;
+        (name == FILE).then(|| (file.unwrap_or(path).to_owned(), file.is_some()))
+    })
+}
 
 /// One uniform as the plugin sets it: its GL type code and raw values
 pub struct Uniform {
@@ -175,8 +254,7 @@ const fn aligned(n: usize) -> usize {
 }
 
 impl Link {
-    /// The plugin's socket, when Hyprland has it loaded
-    pub fn connect(path: &std::path::Path) -> io::Result<Self> {
+    fn connect(path: &Path) -> io::Result<Self> {
         // SAFETY: plain syscalls on descriptors created and owned here
         unsafe {
             let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
@@ -204,6 +282,17 @@ impl Link {
     /// Readable or hung up when the plugin goes away
     pub fn fd(&self) -> BorrowedFd<'_> {
         self.socket.as_fd()
+    }
+
+    /// The process on the other end: Hyprland
+    fn peer(&self) -> Option<i32> {
+        // SAFETY: getsockopt writes at most `len` bytes into the ucred
+        unsafe {
+            let mut cred: libc::ucred = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            let ok = libc::getsockopt(self.socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &raw mut len) == 0;
+            (ok && cred.pid > 0).then_some(cred.pid)
+        }
     }
 
     fn unmap(&mut self) {
@@ -354,4 +443,49 @@ fn send(socket: i32, data: &[u8], fds: &[i32]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_plugin_is_found_in_hyprlands_memory_map() {
+        let maps = "\
+7f10a000-7f10b000 r--p 00000000 103:02 1234   /usr/lib/libc.so.6
+7f20a000-7f20b000 r--p 00000000 103:02 5678   /var/cache/hyprpm/u/hyprexpo/hyprexpo.so
+7f30a000-7f30b000 r-xp 00001000 103:02 9012   /var/cache/hyprpm/u/cavawall/cavawall.so
+";
+        assert_eq!(find_mapped(maps), Some(("/var/cache/hyprpm/u/cavawall/cavawall.so".to_owned(), false)));
+    }
+
+    #[test]
+    fn a_plugin_rebuilt_since_it_loaded_is_marked() {
+        let maps = "7f30a000-7f30b000 r-xp 00001000 103:02 9012   /home/u/cavawall/hyprland/cavawall.so (deleted)\n";
+        assert_eq!(find_mapped(maps), Some(("/home/u/cavawall/hyprland/cavawall.so".to_owned(), true)));
+        assert_eq!(find_mapped("7f10a000-7f10b000 r--p 00000000 103:02 1 /usr/lib/notcavawall.so\n"), None);
+    }
+
+    #[test]
+    fn status_says_why_frames_skip_the_plugin() {
+        let missing = Path::new("/nonexistent/.cavawall.sock");
+        let here = std::env::current_exe().unwrap();
+        assert_eq!(Presence::Absent.describe(Some(missing)), "not loaded");
+        assert!(Presence::Absent.describe(Some(&here)).starts_with("loaded since"), "a socket made after startup");
+        assert_eq!(Presence::Closed.describe(Some(missing)), "unloaded");
+        assert!(Presence::Closed.describe(Some(&here)).contains("hyprland.log"), "still loaded, so it said no");
+        assert_eq!(Presence::Off("CAVAWALL_PLUGIN=0").describe(None), "off (CAVAWALL_PLUGIN=0)");
+    }
+
+    #[test]
+    fn opening_a_missing_socket_is_absent_and_a_dead_one_refused() {
+        let dir = std::env::temp_dir().join(format!("cavawall-plugin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join(".cavawall.sock");
+        assert!(matches!(open(&socket), (None, Presence::Absent)));
+        // A socket file nobody listens on, as a crashed Hyprland leaves
+        drop(std::os::unix::net::UnixDatagram::bind(&socket).unwrap());
+        assert!(matches!(open(&socket), (None, Presence::Refused(_))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -565,6 +565,10 @@ struct AppState {
     /// compiles; None draws on this process's own surface
     link: Option<plugin::Link>,
     es_sources: Option<(String, String)>,
+    /// Why frames do or do not go through the plugin, and where it listens,
+    /// for `status`
+    plugin_presence: plugin::Presence,
+    plugin_socket: Option<std::path::PathBuf>,
     /// Frames made in a row while the last drawn one's callback was still
     /// out, and whether that has paused capture until it comes
     unanswered: u32,
@@ -810,11 +814,17 @@ impl AppState {
     fn act_on(&mut self, changed: scheme::Changed) {
         // Ordered so the common case (nothing changed) never reaches
         // debug_enabled(). The watch is otherwise unobservable from outside
-        if (changed.scheme || changed.shell || changed.wallpaper) && debug_enabled() {
+        if (changed.scheme || changed.shell || changed.wallpaper || changed.plugin) && debug_enabled() {
             say!(
-                "watch fired scheme={} shell={} wallpaper={}",
-                changed.scheme, changed.shell, changed.wallpaper
+                "watch fired scheme={} shell={} wallpaper={} plugin={}",
+                changed.scheme, changed.shell, changed.wallpaper, changed.plugin
             );
+        }
+        // Whatever the link was, it went to the plugin before this one. A
+        // fresh start connects, and leaves the surface unmapped
+        if changed.plugin {
+            say!("the Hyprland plugin loaded; starting over to draw through it");
+            self.reexec();
         }
         // Bars first: a changed count re-execs, which re-reads the scheme on the
         // way up anyway, so resolving colours before that would be thrown away
@@ -895,6 +905,9 @@ impl AppState {
                     "framerate_from": self.framerate_from,
                     "parked": self.idle,
                     "presenter": if self.link.is_some() { "hyprland plugin" } else { "surface" },
+                    "plugin": self.plugin_presence.describe(self.plugin_socket.as_deref()),
+                    "plugin_socket": self.plugin_socket,
+                    "plugin_file": self.plugin_file(),
                     "disabled": false,
                     "curve_key": self.curve_key,
                 });
@@ -907,7 +920,7 @@ impl AppState {
             }
             Request::Refresh => {
                 control::write_response(stream, &Response::ok(None));
-                self.act_on(scheme::Changed { scheme: true, shell: false, wallpaper: true });
+                self.act_on(scheme::Changed { scheme: true, wallpaper: true, ..Default::default() });
             }
             Request::Stop => {
                 control::write_response(stream, &Response::ok(None));
@@ -1028,8 +1041,17 @@ impl AppState {
         if let Some(link) = self.link.take() {
             self.poll.remove(link.fd());
         }
+        self.plugin_presence = plugin::Presence::Closed;
         self.force_full_damage = true;
         self.redraw = true;
+    }
+
+    /// The file Hyprland loaded the plugin from, marked when it has been
+    /// rebuilt since, for `status`
+    fn plugin_file(&self) -> Option<String> {
+        let plugin::Presence::Connected { hyprland: Some(pid) } = self.plugin_presence else { return None };
+        let (file, replaced) = plugin::loaded_file(pid)?;
+        Some(if replaced { format!("{file} (rebuilt since it loaded; load it again to use the new one)") } else { file })
     }
 
     /// Sleep until something happens, handle it, and again, for good

@@ -90,7 +90,7 @@ pub(crate) fn run(config_path: PathBuf, config_dir: PathBuf, key: Option<String>
         .unwrap_or_else(|e| fatal!("cannot reach a Wayland compositor ({e}); is WAYLAND_DISPLAY set?"));
     let mut queue = conn.new_event_queue::<Dormant>();
     let mut poll = Poll::new().unwrap_or_else(|e| fatal!("cannot start the event loop: {e}"));
-    let mut state = Dormant { config_path, config_dir, key, watch: scheme::Watch::new(false, false, true), pinned_output };
+    let mut state = Dormant { config_path, config_dir, key, watch: scheme::Watch::new(false, false, true, None), pinned_output };
     let listener = match control::bind() {
         Ok(listener) => poll.add(listener.as_fd(), Source::Control).is_ok().then_some(listener),
         Err(e) => {
