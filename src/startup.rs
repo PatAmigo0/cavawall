@@ -18,6 +18,32 @@ fn default_config_path() -> PathBuf {
     PathBuf::from("config.toml")
 }
 
+/// The lock's descriptor, which a re-exec keeps open for the next image
+pub(crate) static LOCK_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// The lock a re-exec handed over in `CAVAWALL_LOCK_FD`, if that descriptor
+/// is still this lock file: held all through the swap, never released
+fn inherited_lock(path: &std::path::Path) -> Option<fs::File> {
+    use std::os::unix::fs::MetadataExt as _;
+    let fd: i32 = env::var("CAVAWALL_LOCK_FD").ok()?.parse().ok()?;
+    // SAFETY: fstat fills the struct it is handed, for any descriptor number
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &raw mut st) } != 0 {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    if st.st_dev != meta.dev() || st.st_ino != meta.ino() {
+        return None;
+    }
+    // SAFETY: the previous image opened it and passed it to this one alone
+    let file = unsafe { <fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    // SAFETY: plain flag and lock calls on a descriptor this process owns.
+    // Close-on-exec again, as only a re-exec hands it on; the lock is already
+    // this descriptor's, so taking it again succeeds at once
+    let ours = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0 && libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 };
+    ours.then_some(file)
+}
+
 /// Hold an exclusive lock for the process lifetime, or stand down
 ///
 /// The lock lives on the descriptor, so the returned file must outlive the
@@ -25,6 +51,10 @@ fn default_config_path() -> PathBuf {
 fn claim_single_instance() -> fs::File {
     let dir = env::var_os("XDG_RUNTIME_DIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
     let path = dir.join("cavawall.lock");
+    if let Some(file) = inherited_lock(&path) {
+        LOCK_FD.store(file.as_raw_fd(), std::sync::atomic::Ordering::Relaxed);
+        return file;
+    }
     let file = match fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path) {
         Ok(f) => f,
         Err(e) => {
@@ -40,6 +70,7 @@ fn claim_single_instance() -> fs::File {
         let _ = file.set_len(0);
         let _ = write!(&file, "{}", std::process::id());
         let _ = (&file).flush();
+        LOCK_FD.store(file.as_raw_fd(), std::sync::atomic::Ordering::Relaxed);
         return file;
     }
     // Someone else owns the surface. 0, so a launcher reads it as stand-down;
@@ -230,6 +261,7 @@ pub(crate) fn run() {
     unsafe {
         env::remove_var("CAVAWALL_REEXEC");
         env::remove_var("CAVAWALL_WARM");
+        env::remove_var("CAVAWALL_LOCK_FD");
     }
     if let Some(crash) = cavawall::log::previous_crash() {
         say!("the previous instance crashed: {crash}");
@@ -253,8 +285,10 @@ pub(crate) fn run() {
     let follow_bars = config.scheme.as_ref().and_then(|s| s.bars).unwrap_or(false);
     // One read of the wallpaper answers both questions asked of it: which
     // per-wallpaper file applies, and how the image crops onto the output
+    // A bare file name's parent is "", which nothing can watch
     let config_dir = config_filename
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf);
     // Read unconditionally: a per-wallpaper file may choose the figure, so the
     // key is needed before the mode is
@@ -966,6 +1000,10 @@ pub(crate) fn run() {
     }
     if compiler_kept > COMPILER_KEPT && !warm {
         say!("the GPU driver kept {} MB after compiling the shaders; starting again from its shader cache", compiler_kept >> 20);
+        // A driver writes its cache from a thread exec would cut off; EGL's
+        // teardown waits for it
+        let _ = egl.make_current(egl_display, None, None, None);
+        let _ = egl.terminate(egl_display);
         fatal!("cannot start again: {}", exec_self(Pin::Keep, &[("CAVAWALL_WARM", "1")]));
     }
 

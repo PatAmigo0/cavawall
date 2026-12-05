@@ -469,18 +469,24 @@ fn exec_self(pin: Pin, set: &[(&str, &str)]) -> std::io::Error {
     // argv[0] before current_exe(): the service and `cavawall start` exec us
     // by absolute path, and after a `cargo install` over a running instance
     // /proc/self/exe reads back as "<path> (deleted)", which will not exec.
-    // Both are checked for existence so neither can hand over a dead path
+    // Both are checked for existence so neither can hand over a dead path;
+    // the binary's own directory or PATH is the last resort, as for a bare name
     let program: Option<PathBuf> = env::args_os()
         .next()
         .map(PathBuf::from)
         .filter(|p| p.is_absolute() && p.exists())
-        .or_else(|| env::current_exe().ok().filter(|p| p.exists()));
+        .or_else(|| env::current_exe().ok().filter(|p| p.exists()))
+        .or_else(cavawall::daemon);
     let args: Vec<CString> = env::args_os()
         .filter_map(|a| CString::new(a.as_os_str().as_bytes()).ok())
         .collect();
+    // The lock goes through the exec open, so no moment passes without it
+    let lock = startup::LOCK_FD.load(Ordering::Relaxed);
+    let lock_text = lock.to_string();
+    let handed = (lock >= 0).then_some(("CAVAWALL_LOCK_FD", lock_text.as_str()));
     // The next image is this instance carrying on, not a new start
     let pinned = if let Pin::Set(o) = pin { Some(("CAVAWALL_OUTPUT", o)) } else { None };
-    let added: Vec<(&str, &str)> = std::iter::once(("CAVAWALL_REEXEC", "1")).chain(pinned).chain(set.iter().copied()).collect();
+    let added: Vec<(&str, &str)> = std::iter::once(("CAVAWALL_REEXEC", "1")).chain(pinned).chain(handed).chain(set.iter().copied()).collect();
     let envs: Vec<CString> = env::vars_os()
         .filter(|(k, _)| {
             !added.iter().any(|(a, _)| k == a) && (matches!(pin, Pin::Keep) || k != "CAVAWALL_OUTPUT")
@@ -499,9 +505,21 @@ fn exec_self(pin: Pin, set: &[(&str, &str)]) -> std::io::Error {
     let nul_terminated = |v: &[CString]| v.iter().map(|a| a.as_ptr()).chain([ptr::null()]).collect::<Vec<_>>();
     let (argv, envp) = (nul_terminated(&args), nul_terminated(&envs));
     close_on_exec();
-    // SAFETY: every pointer is a live CString and both arrays end in NULL
-    unsafe { libc::execve(prog.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
-    std::io::Error::last_os_error()
+    // SAFETY: flag changes on the lock's own descriptor, then the exec; every
+    // pointer is a live CString and both arrays end in NULL
+    unsafe {
+        if lock >= 0 {
+            libc::fcntl(lock, libc::F_SETFD, 0);
+        }
+        libc::execve(prog.as_ptr(), argv.as_ptr(), envp.as_ptr());
+    }
+    let err = std::io::Error::last_os_error();
+    // Still this image: children it starts must not hold the lock open
+    if lock >= 0 {
+        // SAFETY: as above
+        unsafe { libc::fcntl(lock, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    err
 }
 
 /// Every descriptor past stderr closes on exec. The GPU driver opens a render
@@ -1068,12 +1086,17 @@ impl AppState {
             if EXITING.load(Ordering::Relaxed) {
                 self.clear_and_exit("SIGTERM or SIGINT");
             }
-            let sent = queue.dispatch_pending(&mut self).map_err(|e| e.to_string()).and_then(|_| events::flush(&queue));
-            if let Err(e) = sent {
-                Self::connection_lost(&e);
+            if let Err(e) = queue.dispatch_pending(&mut self) {
+                Self::connection_lost(&e.to_string());
             }
             if self.stalled && !self.frame_pending {
                 self.resume();
+            }
+            // A frame callback dispatched just now lets a waiting frame go
+            // here, not after the next wakeup
+            self.maybe_draw();
+            if let Err(e) = events::flush(&queue) {
+                Self::connection_lost(&e);
             }
             let want = self.wants_compositor();
             if want != self.compositor_armed {
