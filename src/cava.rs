@@ -84,8 +84,11 @@ const FLUSH: f64 = 1e-30;
 /// What a band sum needs of an FFT: one channel's spectrum over the newest
 /// frames of its ring, and a bar's summed magnitudes in it
 trait Spectrum<S> {
+    /// Working space a transform borrows: one buffer serves both FFTs,
+    /// which run in turn, so it stays in cache between them
+    type Scratch: ?Sized;
     /// `ring` is one channel, oldest frame at `head`
-    fn run(&mut self, ring: &[S], head: usize);
+    fn run(&mut self, ring: &[S], head: usize, scratch: &mut Self::Scratch);
     fn band(&self, bins: std::ops::Range<usize>) -> f64;
 }
 
@@ -104,7 +107,6 @@ struct Fft {
     /// One channel at a time: the other reuses the buffers while they are
     /// still in cache
     spectrum: Box<[Complex<f64>]>,
-    scratch: Box<[Complex<f64>]>,
 }
 
 impl Fft {
@@ -115,9 +117,12 @@ impl Fft {
             window: (0..size).map(|i| hann((size - 1 - i) as f64, size)).collect(),
             input: plan.make_input_vec().into_boxed_slice(),
             spectrum: plan.make_output_vec().into_boxed_slice(),
-            scratch: plan.make_scratch_vec().into_boxed_slice(),
             plan,
         }
+    }
+
+    fn scratch_len(&self) -> usize {
+        self.plan.get_scratch_len()
     }
 }
 
@@ -125,7 +130,9 @@ impl<S: Copy> Spectrum<S> for Fft
 where
     f64: From<S>,
 {
-    fn run(&mut self, ring: &[S], head: usize) {
+    type Scratch = [Complex<f64>];
+
+    fn run(&mut self, ring: &[S], head: usize, scratch: &mut [Complex<f64>]) {
         let start = (head + ring.len() - self.size) % ring.len();
         let first = &ring[start..(start + self.size).min(ring.len())];
         let second = &ring[..self.size - first.len()];
@@ -137,8 +144,9 @@ where
         for ((x, s), w) in b.iter_mut().zip(second).zip(wb) {
             *x = *w * f64::from(*s);
         }
+        let len = self.plan.get_scratch_len();
         self.plan
-            .process_with_scratch(&mut self.input, &mut self.spectrum, &mut self.scratch)
+            .process_with_scratch(&mut self.input, &mut self.spectrum, &mut scratch[..len])
             .expect("buffers come from the plan");
     }
 
@@ -159,7 +167,6 @@ struct FastFft {
     half_window: Box<[f32]>,
     /// The windowed frames as pairs, then their transform
     buf: Box<[Complex<f32>]>,
-    scratch: Box<[Complex<f32>]>,
     plan: Arc<dyn rustfft::Fft<f32>>,
     /// e^(-2 pi i k / size) for every bin a bar reads
     twiddles: Box<[Complex<f32>]>,
@@ -201,7 +208,6 @@ impl FastFft {
             size,
             half_window: (0..size / 2).map(|n| window(n) as f32).collect(),
             buf: vec![Complex::new(0.0, 0.0); size / 2].into_boxed_slice(),
-            scratch: vec![Complex::new(0.0, 0.0); plan.get_inplace_scratch_len()].into_boxed_slice(),
             twiddles: (0..bins).map(turn).collect(),
             weights: weight.map_or_else(Box::default, |w| (0..bins).map(|k| w(k) as f32).collect()),
             plan,
@@ -244,11 +250,19 @@ fn unpacked(a: Complex<f32>, mirror: Complex<f32>, w: Complex<f32>) -> f32 {
     fma(xr, xr, xi * xi).sqrt()
 }
 
+impl FastFft {
+    fn scratch_len(&self) -> usize {
+        self.plan.get_inplace_scratch_len()
+    }
+}
+
 impl<S: Copy> Spectrum<S> for FastFft
 where
     f32: From<S>,
 {
-    fn run(&mut self, ring: &[S], head: usize) {
+    type Scratch = [Complex<f32>];
+
+    fn run(&mut self, ring: &[S], head: usize, scratch: &mut [Complex<f32>]) {
         let n = self.size;
         let start = (head + ring.len() - n) % ring.len();
         let first = &ring[start..(start + n).min(ring.len())];
@@ -259,7 +273,8 @@ where
         let (x1, x2) = x.split_at_mut(first.len());
         windowed(x1, first, 0, &self.half_window);
         windowed(x2, second, first.len(), &self.half_window);
-        self.plan.process_with_scratch(&mut self.buf, &mut self.scratch);
+        let len = self.plan.get_inplace_scratch_len();
+        self.plan.process_with_scratch(&mut self.buf, &mut scratch[..len]);
     }
 
     fn band(&self, bins: std::ops::Range<usize>) -> f64 {
@@ -363,13 +378,13 @@ fn lowpass(ch: &[i16], at: usize) -> f32 {
     sum as f32
 }
 
-/// Both FFTs, the bass one first
+/// Both FFTs, the bass one first, and the scratch they share
 enum Ffts {
     /// The default: f32, no spectrum kept, the bass FFT on decimated frames
     /// when its bars allow
-    Fast(FastFft, FastFft),
+    Fast(FastFft, FastFft, Box<[Complex<f32>]>),
     /// As cava runs them
-    Exact(Fft, Fft),
+    Exact(Fft, Fft, Box<[Complex<f64>]>),
 }
 
 /// Which FFT bins each bar sums, and its eq
@@ -385,16 +400,22 @@ impl Bands {
     /// first: one channel's FFTs and sums, then the other's in the same
     /// buffers. An FFT no bar reads is not run: past 100 Hz the bass one's
     /// only use is the bars below it
-    fn fill<B: Spectrum<S>, T: Spectrum<i16>, S: Copy>(&self, bass: &mut B, treble: &mut T, raw: (&[i16], usize), low: (&[S], usize), used: [bool; 2], out: &mut [f64]) {
+    fn fill<B, T, S, X>(&self, (bass, treble, scratch): (&mut B, &mut T, &mut X), raw: (&[i16], usize), low: (&[S], usize), used: [bool; 2], out: &mut [f64])
+    where
+        B: Spectrum<S, Scratch = X>,
+        T: Spectrum<i16, Scratch = X>,
+        S: Copy,
+        X: ?Sized,
+    {
         let bars = self.eq.len();
         let (rl, ll) = (raw.0.len() / 2, low.0.len() / 2);
         for ch in (0..2).filter(|&ch| used[ch]) {
             let out = &mut out[ch * bars..(ch + 1) * bars];
             if self.bass > 0 {
-                bass.run(&low.0[ch * ll..(ch + 1) * ll], low.1);
+                bass.run(&low.0[ch * ll..(ch + 1) * ll], low.1, scratch);
             }
             if self.bass < bars {
-                treble.run(&raw.0[ch * rl..(ch + 1) * rl], raw.1);
+                treble.run(&raw.0[ch * rl..(ch + 1) * rl], raw.1, scratch);
             }
             for (n, v) in out.iter_mut().enumerate() {
                 let sum = if n < self.bass { bass.band(self.bins[n].clone()) } else { treble.band(self.bins[n].clone()) };
@@ -552,11 +573,15 @@ impl Plan {
         let decimate = !precise && bass_top <= bass_size / DECIMATE / 2 + 1;
         let ffts = if precise {
             let mut planner = RealFftPlanner::new();
-            Ffts::Exact(Fft::new(bass_size, &mut planner), Fft::new(size, &mut planner))
+            let (bass, treble) = (Fft::new(bass_size, &mut planner), Fft::new(size, &mut planner));
+            let scratch = vec![Complex::new(0.0, 0.0); bass.scratch_len().max(treble.scratch_len())].into_boxed_slice();
+            Ffts::Exact(bass, treble, scratch)
         } else {
             let mut planner = rustfft::FftPlanner::new();
             let bass = if decimate { FastFft::decimated(bass_size, bass_top, &mut planner) } else { FastFft::new(bass_size, bass_top, &mut planner) };
-            Ffts::Fast(bass, FastFft::new(size, treble_top, &mut planner))
+            let treble = FastFft::new(size, treble_top, &mut planner);
+            let scratch = vec![Complex::new(0.0, 0.0); bass.scratch_len().max(treble.scratch_len())].into_boxed_slice();
+            Ffts::Fast(bass, treble, scratch)
         };
         let zeros = || vec![0.0; bars * 2].into_boxed_slice();
         Ok(Self {
@@ -625,9 +650,9 @@ impl Plan {
         if self.quiet < len {
             let raw = (&*self.ring, self.head);
             match (&mut self.ffts, &self.decimated) {
-                (Ffts::Fast(bass, treble), Some(d)) => self.bands.fill(bass, treble, raw, (&*d.ring, d.head), self.used, out),
-                (Ffts::Fast(bass, treble), None) => self.bands.fill(bass, treble, raw, raw, self.used, out),
-                (Ffts::Exact(bass, treble), _) => self.bands.fill(bass, treble, raw, raw, self.used, out),
+                (Ffts::Fast(b, t, x), Some(d)) => self.bands.fill((b, t, &mut **x), raw, (&*d.ring, d.head), self.used, out),
+                (Ffts::Fast(b, t, x), None) => self.bands.fill((b, t, &mut **x), raw, raw, self.used, out),
+                (Ffts::Exact(b, t, x), _) => self.bands.fill((b, t, &mut **x), raw, raw, self.used, out),
             }
         } else {
             out.fill(0.0);
