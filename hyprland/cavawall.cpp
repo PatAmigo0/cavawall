@@ -365,26 +365,84 @@ namespace {
         g_deadVaos.clear();
     }
 
+    // Hyprland's GL state as found, put back when this goes out of scope
+    struct SSavedState {
+        GLint     program = 0, vao = 0, array = 0, unit = 0;
+        GLint     blendFunc[4] = {}, viewport[4] = {}, scissor[4] = {};
+        GLboolean blend, scissored, culled, depth;
+
+        SSavedState() :
+            blend(glIsEnabled(GL_BLEND)), scissored(glIsEnabled(GL_SCISSOR_TEST)), culled(glIsEnabled(GL_CULL_FACE)), depth(glIsEnabled(GL_DEPTH_TEST)) {
+            glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+            glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+            glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &array);
+            glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+            glGetIntegerv(GL_BLEND_SRC_RGB, &blendFunc[0]);
+            glGetIntegerv(GL_BLEND_DST_RGB, &blendFunc[1]);
+            glGetIntegerv(GL_BLEND_SRC_ALPHA, &blendFunc[2]);
+            glGetIntegerv(GL_BLEND_DST_ALPHA, &blendFunc[3]);
+            glGetIntegerv(GL_VIEWPORT, viewport);
+            glGetIntegerv(GL_SCISSOR_BOX, scissor);
+        }
+        SSavedState(const SSavedState&)            = delete;
+        SSavedState& operator=(const SSavedState&) = delete;
+        SSavedState(SSavedState&&)                 = delete;
+        SSavedState& operator=(SSavedState&&)      = delete;
+        ~SSavedState() {
+            glUseProgram(program);
+            glBindVertexArray(vao);
+            glBindBuffer(GL_ARRAY_BUFFER, array);
+            glActiveTexture(unit);
+            glBlendFuncSeparate(blendFunc[0], blendFunc[1], blendFunc[2], blendFunc[3]);
+            const auto cap = [](GLenum what, GLboolean on) { on ? glEnable(what) : glDisable(what); };
+            cap(GL_BLEND, blend);
+            cap(GL_SCISSOR_TEST, scissored);
+            cap(GL_CULL_FACE, culled);
+            cap(GL_DEPTH_TEST, depth);
+            glScissor(scissor[0], scissor[1], scissor[2], scissor[3]);
+            glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+        }
+    };
+
+    // The GL objects for the setup, made on its first draw. False while there are none
+    bool ready() {
+        auto& c = g_client;
+        if (c.built)
+            return c.program != 0;
+        c.built = true;
+        if (build())
+            return true;
+        retire();
+        c.built = true; // a setup that does not build is not tried every frame
+        // Not mid-frame: the close damages and removes event sources
+        wl_event_loop_add_idle(
+            g_pCompositor->m_wlEventLoop,
+            [](void* generation) {
+                if (reinterpret_cast<uintptr_t>(generation) == g_generation && g_client.socket >= 0)
+                    refuse("the scene did not build: " + g_buildError);
+            },
+            reinterpret_cast<void*>(g_generation)); // NOLINT(performance-no-int-to-ptr): a number, never dereferenced
+        return false;
+    }
+
+    // The newest heights into the buffer the draw reads, when a frame came since the last
+    void upload(uint64_t newest) {
+        auto&       c = g_client;
+        const auto& h = c.setup.heights;
+        if (newest == c.uploaded)
+            return;
+        const size_t bytes = h.bars * sizeof(uint16_t);
+        if (const auto* slot = at<uint16_t>(size_t(h.offset) + size_t(newest % h.slots) * bytes, h.bars)) {
+            // A whole new store: GL need not wait for a draw still reading the last
+            glBufferData(GL_ARRAY_BUFFER, bytes, slot, GL_STREAM_DRAW);
+            c.uploaded = newest;
+        }
+    }
+
     void drawBars(const PHLMONITOR& m, const CRegion& frameDamage) {
         auto&       c = g_client;
         const auto& s = c.setup;
-        if (!c.built) {
-            c.built = true;
-            if (!build()) {
-                retire();
-                c.built = true; // a setup that does not build is not tried every frame
-                // Not mid-frame: the close damages and removes event sources
-                wl_event_loop_add_idle(
-                    g_pCompositor->m_wlEventLoop,
-                    [](void* generation) {
-                        if (reinterpret_cast<uintptr_t>(generation) == g_generation && g_client.socket >= 0)
-                            refuse("the scene did not build: " + g_buildError);
-                    },
-                    reinterpret_cast<void*>(g_generation)); // NOLINT(performance-no-int-to-ptr): a number, never dereferenced
-                return;
-            }
-        }
-        if (!c.program)
+        if (!ready())
             return;
 
         // The framebuffer is the monitor in pixels, row 0 at the top
@@ -399,50 +457,31 @@ namespace {
             if (x0 < x1 && y0 < y1)
                 c.clips.push_back({x0, y0, x1 - x0, y1 - y0});
         });
-        if (c.clips.empty())
-            return;
-
         // The newest heights: the slot whose number is in `sequence`
         const auto* seq = at<uint64_t>(s.heights.sequence);
-        if (!seq)
+        if (c.clips.empty() || !seq)
             return;
-        const uint64_t newest = __atomic_load_n(seq, __ATOMIC_ACQUIRE);
-
-        GLint prev[8] = {};
-        GLint viewport[4], scissor[4];
-        glGetIntegerv(GL_CURRENT_PROGRAM, &prev[0]);
-        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev[1]);
-        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev[2]);
-        glGetIntegerv(GL_ACTIVE_TEXTURE, &prev[3]);
-        glGetIntegerv(GL_BLEND_SRC_RGB, &prev[4]);
-        glGetIntegerv(GL_BLEND_DST_RGB, &prev[5]);
-        glGetIntegerv(GL_BLEND_SRC_ALPHA, &prev[6]);
-        glGetIntegerv(GL_BLEND_DST_ALPHA, &prev[7]);
-        const GLboolean blend = glIsEnabled(GL_BLEND), scissored = glIsEnabled(GL_SCISSOR_TEST);
-        glGetIntegerv(GL_VIEWPORT, viewport);
-        glGetIntegerv(GL_SCISSOR_BOX, scissor);
+        const uint64_t    newest = __atomic_load_n(seq, __ATOMIC_ACQUIRE);
+        const SSavedState saved;
 
         glViewport(x, y, w, h);
+        // Off while drawing, whatever another pass left: FlipY reverses the
+        // quad's winding, which culling would throw away
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_DEPTH_TEST);
         glEnable(GL_BLEND);
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         glUseProgram(c.program);
-        // Surface pixels count up from its bottom left at its own scale
-        const std::array<float, 4> fragMap = {float(x), float(y + h), float(1.0 / m->m_scale), float(-1.0 / m->m_scale)};
+        // Surface pixels count up from its bottom left. The box's own size in
+        // each, not 1/scale: rounded at a fractional scale, those differ
+        const std::array<float, 4> fragMap = {float(x), float(y + h), float(double(s.w) / std::max(w, 1)), float(-double(s.h) / std::max(h, 1))};
         if (c.fragMap >= 0 && fragMap != c.fragMapSet) {
             glUniform4f(c.fragMap, fragMap[0], fragMap[1], fragMap[2], fragMap[3]);
             c.fragMapSet = fragMap;
         }
         glBindVertexArray(c.vao);
         glBindBuffer(GL_ARRAY_BUFFER, c.heights);
-        if (newest != c.uploaded) {
-            const size_t bytes = s.heights.bars * sizeof(uint16_t);
-            const auto*  slot  = at<uint16_t>(size_t(s.heights.offset) + size_t(newest % s.heights.slots) * bytes, s.heights.bars);
-            if (slot) {
-                // A whole new store: GL need not wait for a draw still reading the last
-                glBufferData(GL_ARRAY_BUFFER, bytes, slot, GL_STREAM_DRAW);
-                c.uploaded = newest;
-            }
-        }
+        upload(newest);
         for (size_t i = 0; i < c.buffers.size(); i++)
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, c.bufferDescs[i].binding, c.buffers[i]);
         std::array<GLint, MAX_TEXTURES> prevTex = {};
@@ -460,18 +499,6 @@ namespace {
             glActiveTexture(GL_TEXTURE0 + c.textureDescs[i].unit);
             glBindTexture(GL_TEXTURE_2D, prevTex[i]);
         }
-
-        glUseProgram(prev[0]);
-        glBindVertexArray(prev[1]);
-        glBindBuffer(GL_ARRAY_BUFFER, prev[2]);
-        glActiveTexture(prev[3]);
-        glBlendFuncSeparate(prev[4], prev[5], prev[6], prev[7]);
-        if (!blend)
-            glDisable(GL_BLEND);
-        if (!scissored)
-            glDisable(GL_SCISSOR_TEST);
-        glScissor(scissor[0], scissor[1], scissor[2], scissor[3]);
-        glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
     }
 
     class CCavaPass : public IPassElement {
