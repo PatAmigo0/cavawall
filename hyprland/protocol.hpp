@@ -1,0 +1,72 @@
+// What cavawall sends this plugin. One setup message on a sequenced-packet
+// socket carries the shared memory and an eventfd; everything else lives in
+// that memory, which cavawall writes and this only reads
+#pragma once
+#include <cstdint>
+
+namespace cava {
+    constexpr uint32_t VERSION = 1;
+
+    // Offsets are bytes from the start of the shared memory
+    struct SBlob {
+        uint32_t offset;
+        uint32_t length;
+    };
+
+    enum eUniform : uint32_t {
+        U_FLOAT = 1, // count floats
+        U_VEC2,
+        U_VEC3,
+        U_VEC4,
+        U_INT, // count ints
+        U_UINT,
+    };
+
+    struct SUniform {
+        SBlob    name;
+        eUniform type;
+        uint32_t count;
+        SBlob    values;
+    };
+
+    struct SBuffer {
+        uint32_t binding; // shader storage binding point
+        SBlob    data;
+    };
+
+    enum eTexture : uint32_t {
+        T_R16UI = 1,
+        T_RGBA8,
+    };
+
+    struct STexture {
+        uint32_t unit;
+        eTexture format;
+        uint32_t width, height;
+        SBlob    data;
+    };
+
+    // Where each frame's heights land: a ring of `slots`, each `bars` u16,
+    // and the sequence number of the newest, written last
+    struct SHeights {
+        uint32_t offset;
+        uint32_t slots;
+        uint32_t bars;
+        uint32_t sequence; // offset of a u64 the newest slot's number sits in
+    };
+
+    struct SSetup {
+        uint32_t version;
+        // The monitor to draw on, and where on it in monitor pixels from its top left
+        SBlob    monitor;
+        int32_t  x, y, w, h;
+        SBlob    vertex, fragment; // GLSL ES 3.20 sources
+        SHeights heights;
+        uint32_t uniforms, buffers, textures; // counts
+        uint32_t uniformsAt, buffersAt, texturesAt; // offsets of the arrays
+    };
+
+    // Messages, by their first byte
+    constexpr uint8_t MSG_SETUP = 'S'; // then an SSetup, with [shm, eventfd] attached
+    constexpr uint8_t MSG_HIDE  = 'H'; // stop drawing until the next frame
+}
