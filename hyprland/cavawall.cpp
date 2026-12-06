@@ -54,8 +54,12 @@ namespace {
         // the loop would call into the unmapped plugin
         wl_event_source*            idleSource = nullptr;
         std::string                 refusing;
-        const uint8_t*              shm     = nullptr;
-        size_t                      shmSize = 0;
+        // The scene, mapped until its GL objects are built, and the heights,
+        // mapped for as long as the setup lasts
+        const uint8_t*              shm      = nullptr;
+        size_t                      shmSize  = 0;
+        const uint8_t*              ring     = nullptr;
+        size_t                      ringSize = 0;
         cava::SSetup                setup   = {};
         // The setup's lists, copied out once checked: cavawall can still write
         // the memory they came from
@@ -103,13 +107,25 @@ namespace {
         return nullptr;
     }
 
-    // `count` Ts at `offset` in the client's memory, or null where they would
-    // not fit or would sit misaligned
+    // `count` Ts at `offset` in `size` bytes from `base`, or null where they
+    // would not fit or would sit misaligned
+    template <typename T>
+    const T* inside(const uint8_t* base, size_t size, size_t offset, size_t count) {
+        if (!base || offset % alignof(T) != 0 || offset > size || count > (size - offset) / sizeof(T))
+            return nullptr;
+        return reinterpret_cast<const T*>(base + offset);
+    }
+
+    // In the scene's memory
     template <typename T>
     const T* at(const SClient& c, size_t offset, size_t count = 1) {
-        if (!c.shm || offset % alignof(T) != 0 || offset > c.shmSize || count > (c.shmSize - offset) / sizeof(T))
-            return nullptr;
-        return reinterpret_cast<const T*>(c.shm + offset);
+        return inside<T>(c.shm, c.shmSize, offset, count);
+    }
+
+    // In the heights' memory
+    template <typename T>
+    const T* ringAt(const SClient& c, size_t offset, size_t count = 1) {
+        return inside<T>(c.ring, c.ringSize, offset, count);
     }
 
     std::string text(const SClient& c, const cava::SBlob& b) {
@@ -133,8 +149,8 @@ namespace {
     // as large as GL will read, so a bad setup is refused before a draw reads past it
     bool sane(const SClient& c, const cava::SSetup& s) {
         const auto& h = s.heights;
-        if (h.slots == 0 || h.slots > MAX_SLOTS || h.bars == 0 || h.bars > MAX_BARS || !at<uint64_t>(c, h.sequence) ||
-            !at<uint16_t>(c, h.offset, size_t(h.slots) * h.bars))
+        if (h.slots == 0 || h.slots > MAX_SLOTS || h.bars == 0 || h.bars > MAX_BARS || !ringAt<uint64_t>(c, h.sequence) ||
+            !ringAt<uint16_t>(c, h.offset, size_t(h.slots) * h.bars))
             return false;
         if (s.w <= 0 || s.h <= 0 || s.pixelW == 0 || s.pixelW > MAX_SIDE || s.pixelH == 0 || s.pixelH > MAX_SIDE || !fits(c, s.monitor) ||
             !fits(c, s.vertex) || !fits(c, s.fragment))
@@ -235,6 +251,8 @@ namespace {
             close(c.socket);
         if (c.shm)
             munmap(const_cast<uint8_t*>(c.shm), c.shmSize);
+        if (c.ring)
+            munmap(const_cast<uint8_t*>(c.ring), c.ringSize);
         std::erase_if(g_clients, [&](const auto& p) { return p.get() == &c; });
     }
 
@@ -483,12 +501,23 @@ namespace {
         }
     };
 
+    // The scene's memory goes once GL has what it holds: textures and buffers
+    // live on the GPU then, and only the heights are read again
+    void releaseScene(SClient& c) {
+        if (c.shm)
+            munmap(const_cast<uint8_t*>(c.shm), c.shmSize);
+        c.shm     = nullptr;
+        c.shmSize = 0;
+    }
+
     // The GL objects for the setup, made on its first draw. False while there are none
     bool ready(SClient& c) {
         if (c.built)
             return c.program != 0;
-        c.built = true;
-        if (build(c))
+        c.built     = true;
+        const bool built = build(c);
+        releaseScene(c);
+        if (built)
             return true;
         retire(c);
         c.built = true; // a setup that does not build is not tried every frame
@@ -502,7 +531,7 @@ namespace {
         if (newest == c.uploaded)
             return;
         const size_t bytes = h.bars * sizeof(uint16_t);
-        if (const auto* slot = at<uint16_t>(c, size_t(h.offset) + size_t(newest % h.slots) * bytes, h.bars)) {
+        if (const auto* slot = ringAt<uint16_t>(c, size_t(h.offset) + size_t(newest % h.slots) * bytes, h.bars)) {
             // A whole new store: GL need not wait for a draw still reading the last
             glBufferData(GL_ARRAY_BUFFER, bytes, slot, GL_STREAM_DRAW);
             c.uploaded = newest;
@@ -530,7 +559,7 @@ namespace {
                 c.clips.push_back({x0, y0, x1 - x0, y1 - y0});
         });
         // The newest heights: the slot whose number is in `sequence`
-        const auto* seq = at<uint64_t>(c, s.heights.sequence);
+        const auto* seq = ringAt<uint64_t>(c, s.heights.sequence);
         if (c.clips.empty() || !seq)
             return;
         const uint64_t    newest = __atomic_load_n(seq, __ATOMIC_ACQUIRE);
@@ -613,11 +642,11 @@ namespace {
     };
 
     // Why a mapped setup cannot be drawn, or empty when it can
-    std::string_view refusal(const SClient& c, int memfd, const cava::SSetup& s) {
+    std::string_view refusal(const SClient& c, std::array<int, 2> memfds, const cava::SSetup& s) {
         // A read past the end of memory that shrank under the mapping is a SIGBUS in the compositor
-        const int seals = fcntl(memfd, F_GET_SEALS);
-        if (seals < 0 || !(seals & F_SEAL_SHRINK))
-            return "the memory is not sealed against shrinking";
+        for (const int fd : memfds)
+            if (const int seals = fcntl(fd, F_GET_SEALS); seals < 0 || !(seals & F_SEAL_SHRINK))
+                return "the memory is not sealed against shrinking";
         if (!sane(c, s))
             return "a part of it lies outside the memory or out of bounds";
         return {};
@@ -642,7 +671,7 @@ namespace {
         std::string unfit;
         if (version != cava::VERSION)
             unfit = std::format("protocol version {}, this plugin speaks {}", version, cava::VERSION);
-        else if (len < 1 + sizeof(cava::SSetup) || fds.size() < 2)
+        else if (len < 1 + sizeof(cava::SSetup) || fds.size() < 3)
             unfit = "the setup is cut short or came without its memory and eventfd";
         if (!unfit.empty()) {
             for (const int fd : fds)
@@ -659,31 +688,36 @@ namespace {
         c.framesSource = nullptr;
         if (c.frames >= 0)
             close(c.frames);
-        if (c.shm)
-            munmap(const_cast<uint8_t*>(c.shm), c.shmSize);
-        c.shm             = nullptr;
+        releaseScene(c);
+        if (c.ring)
+            munmap(const_cast<uint8_t*>(c.ring), c.ringSize);
+        c.ring            = nullptr;
         cava::SSetup next = {};
         std::memcpy(&next, msg + 1, sizeof next);
-        struct stat st    = {};
-        const bool  sized = fstat(fds[0], &st) == 0 && st.st_size > 0;
-        const void* map   = sized ? mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, fds[0], 0) : MAP_FAILED;
-        c.frames          = fds[1];
-        for (size_t i = 2; i < fds.size(); i++)
+        // The whole of a memfd, read-only
+        const auto map = [](int fd) -> std::pair<const uint8_t*, size_t> {
+            struct stat st = {};
+            if (fstat(fd, &st) != 0 || st.st_size <= 0)
+                return {nullptr, 0};
+            const void* p = mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+            return p == MAP_FAILED ? std::pair<const uint8_t*, size_t>{nullptr, 0} : std::pair{static_cast<const uint8_t*>(p), size_t(st.st_size)};
+        };
+        std::tie(c.shm, c.shmSize)   = map(fds[0]);
+        std::tie(c.ring, c.ringSize) = map(fds[1]);
+        c.frames                     = fds[2];
+        for (size_t i = 3; i < fds.size(); i++)
             close(fds[i]);
-        if (map != MAP_FAILED) {
-            c.shm     = static_cast<const uint8_t*>(map);
-            c.shmSize = st.st_size;
-        }
         // The frames are drained in a loop, which must never block the compositor
         const int   flags = fcntl(c.frames, F_GETFL);
         std::string why;
-        if (map == MAP_FAILED)
+        if (!c.shm || !c.ring)
             why = "the memory did not map";
         else if (flags < 0 || fcntl(c.frames, F_SETFL, flags | O_NONBLOCK) < 0)
             why = "the frame descriptor cannot be made non-blocking";
         else
-            why = refusal(c, fds[0], next);
+            why = refusal(c, {fds[0], fds[1]}, next);
         close(fds[0]);
+        close(fds[1]);
         if (!why.empty()) {
             refuse(c, why);
             return;
@@ -825,7 +859,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             return;
         bool drew = false;
         for (const auto& c : g_clients) {
-            if (c->shm && !c->hidden && e.monitor->m_name == c->monitor) {
+            if (c->ring && !c->hidden && e.monitor->m_name == c->monitor) {
                 Render::IHyprRenderer::addPassElement(e.context->get(), makeUnique<CCavaPass>(e.monitor, c->id));
                 drew = true;
             }

@@ -1,15 +1,16 @@
 // What cavawall sends this plugin, on one sequenced-packet connection per
-// monitor. A setup message carries the shared memory, sealed against
-// shrinking, and an eventfd; everything else lives in that memory, which
-// cavawall writes and this only reads. A connection from another process
-// replaces every one the last process had
+// monitor. A setup message carries two memfds, sealed against shrinking, and
+// an eventfd: the scene, which the plugin unmaps once its GL objects hold it,
+// and the heights, which cavawall writes each frame and this only reads. A
+// connection from another process replaces every one the last process had
 #pragma once
 #include <cstdint>
 
 namespace cava {
-    constexpr uint32_t VERSION = 4;
+    constexpr uint32_t VERSION = 5;
 
-    // Offsets are bytes from the start of the shared memory
+    // Offsets are bytes from the start of the scene's memfd, but for the
+    // heights, which count from the start of theirs
     struct SBlob {
         uint32_t offset;
         uint32_t length;
@@ -71,7 +72,7 @@ namespace cava {
     };
 
     // Messages, by their first byte
-    constexpr uint8_t MSG_SETUP = 'S'; // then an SSetup, with [shm, eventfd] attached
+    constexpr uint8_t MSG_SETUP = 'S'; // then an SSetup, with [scene, heights, eventfd] attached
     constexpr uint8_t MSG_HIDE  = 'H'; // stop drawing until the next frame
     // The other way, plugin to cavawall: why it turns a setup down, as text,
     // just before it closes. Hyprland's log is off by default

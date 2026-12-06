@@ -12,7 +12,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const MSG_SETUP: u8 = b'S';
 const MSG_HIDE: u8 = b'H';
 const MSG_REFUSED: u8 = b'R';
@@ -133,14 +133,14 @@ pub fn es_source(src: &str, defines: &str, vertex: bool) -> String {
     }
 }
 
-/// The open connection to the plugin, and the memory the current scene and
-/// its heights live in
+/// The open connection to the plugin, and the memory the current scene's
+/// heights live in. The scene's own memory is the plugin's once sent
 pub struct Link {
     socket: OwnedFd,
     frames: Option<OwnedFd>,
-    map: *mut u8,
-    size: usize,
-    heights: usize,
+    /// The heights' memfd, mapped: the sequence word, then the ring of slots
+    ring: *mut u8,
+    ring_size: usize,
     bars: usize,
     sequence: u64,
 }
@@ -154,6 +154,54 @@ impl Drop for Link {
 /// `n` rounded up to 16, where every blob starts
 const fn aligned(n: usize) -> usize {
     n.div_ceil(16) * 16
+}
+
+/// Where the ring starts in the heights' memfd, past the sequence word
+const RING_AT: usize = 16;
+
+/// A memfd that can be sealed
+fn memfd(name: &std::ffi::CStr) -> io::Result<OwnedFd> {
+    // SAFETY: the name is NUL-terminated; the result is checked
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a fresh descriptor nothing else owns
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// `fd` at `len` bytes, sealed with `seals`
+fn size_and_seal(fd: &OwnedFd, len: usize, seals: libc::c_int) -> io::Result<()> {
+    // SAFETY: plain syscalls on a descriptor owned here
+    unsafe {
+        if libc::ftruncate(fd.as_raw_fd(), libc::off_t::try_from(len).map_err(io::Error::other)?) < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// All of `data` at `offset` in `fd`
+fn write_at(fd: &OwnedFd, mut data: &[u8], mut offset: usize) -> io::Result<()> {
+    while !data.is_empty() {
+        let at = libc::off_t::try_from(offset).map_err(io::Error::other)?;
+        // SAFETY: pwrite reads at most `data.len()` bytes from it
+        let n = unsafe { libc::pwrite(fd.as_raw_fd(), data.as_ptr().cast(), data.len(), at) };
+        match usize::try_from(n) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                data = &data[n..];
+                offset += n;
+            }
+            Err(_) => {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Link {
@@ -178,7 +226,7 @@ impl Link {
             if libc::connect(socket.as_raw_fd(), (&raw const addr).cast(), len) < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self { socket, frames: None, map: std::ptr::null_mut(), size: 0, heights: 0, bars: 0, sequence: 0 })
+            Ok(Self { socket, frames: None, ring: std::ptr::null_mut(), ring_size: 0, bars: 0, sequence: 0 })
         }
     }
 
@@ -199,49 +247,52 @@ impl Link {
     }
 
     fn unmap(&mut self) {
-        if !self.map.is_null() {
+        if !self.ring.is_null() {
             // SAFETY: the mapping is this struct's own, made in `setup`
-            unsafe { libc::munmap(self.map.cast(), self.size) };
-            self.map = std::ptr::null_mut();
+            unsafe { libc::munmap(self.ring.cast(), self.ring_size) };
+            self.ring = std::ptr::null_mut();
         }
     }
 
-    /// Hand the plugin a scene, replacing the last
+    /// Hand the plugin a scene, replacing the last. The scene is written
+    /// straight into its own memfd, sealed against writes too and closed once
+    /// sent: the plugin unmaps it when GL holds it, and the kernel frees it
     ///
     /// # Errors
     /// The plugin went away, or the memory could not be made
     pub fn setup(&mut self, scene: &Scene) -> io::Result<()> {
-        let mut image = vec![0u8; 64];
-        let mut put = |data: &[u8]| -> [u32; 2] {
-            let at = image.len();
-            image.extend_from_slice(data);
-            image.resize(aligned(image.len()), 0);
-            // Past 4 GB the offsets cannot say where: checked once the image is whole
-            [u32::try_from(at).unwrap_or(u32::MAX), u32::try_from(data.len()).unwrap_or(u32::MAX)]
+        let image = memfd(c"cavawall-scene")?;
+        let mut end = 0;
+        let mut put = |data: &[u8]| -> io::Result<[u32; 2]> {
+            let at = end;
+            write_at(&image, data, at)?;
+            end = aligned(at + data.len());
+            // Past 4 GB the offsets cannot say where: checked once the scene is whole
+            Ok([u32::try_from(at).unwrap_or(u32::MAX), u32::try_from(data.len()).unwrap_or(u32::MAX)])
         };
-        let monitor = put(scene.monitor.as_bytes());
-        let vertex = put(scene.sources.0.as_bytes());
-        let fragment = put(scene.sources.1.as_bytes());
+        let monitor = put(scene.monitor.as_bytes())?;
+        let vertex = put(scene.sources.0.as_bytes())?;
+        let fragment = put(scene.sources.1.as_bytes())?;
         let mut records = Vec::new();
         for u in &scene.uniforms {
             let (kind, count, bytes) = encode(u.value);
-            let (name, values) = (put(u.name.to_bytes()), put(&bytes));
+            let (name, values) = (put(u.name.to_bytes())?, put(&bytes)?);
             for v in [name[0], name[1], kind, count, values[0], values[1]] {
                 records.extend_from_slice(&v.to_ne_bytes());
             }
         }
-        let uniforms_at = put(&records)[0];
+        let uniforms_at = put(&records)?[0];
         records.clear();
         for (binding, data) in &scene.buffers {
-            let data = put(data);
+            let data = put(data)?;
             for v in [*binding, data[0], data[1]] {
                 records.extend_from_slice(&v.to_ne_bytes());
             }
         }
-        let buffers_at = put(&records)[0];
+        let buffers_at = put(&records)?[0];
         records.clear();
         for t in &scene.textures {
-            let data = put(t.data);
+            let data = put(t.data)?;
             let format = match t.format {
                 Format::R16ui => T_R16UI,
                 Format::Rgba8 => T_RGBA8,
@@ -250,60 +301,49 @@ impl Link {
                 records.extend_from_slice(&v.to_ne_bytes());
             }
         }
-        let textures_at = put(&records)[0];
-        let bars = scene.bars as usize;
-        let heights = put(&vec![0u8; bars * 2 * SLOTS as usize])[0];
-        if u32::try_from(image.len()).is_err() {
+        let textures_at = put(&records)?[0];
+        if u32::try_from(end).is_err() {
             return Err(io::Error::other("the scene is past the 4 GB the protocol's offsets reach"));
         }
+        // Sealed at its size: memory shrinking under the plugin's mapping
+        // would crash the compositor, so the plugin refuses it unsealed
+        size_and_seal(&image, end.max(16), libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL)?;
+        let bars = scene.bars as usize;
+        let ring_size = RING_AT + bars * 2 * SLOTS as usize;
+        let heights = memfd(c"cavawall-heights")?;
+        size_and_seal(&heights, ring_size, libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL)?;
 
         let mut setup = vec![MSG_SETUP];
         let region = scene.region.map(i32::cast_unsigned);
         let fields = [
             VERSION, monitor[0], monitor[1], region[0], region[1], region[2], region[3], scene.pixels[0], scene.pixels[1], vertex[0], vertex[1], fragment[0], fragment[1],
-            heights, SLOTS, scene.bars, 0, scene.uniforms.len() as u32, scene.buffers.len() as u32, scene.textures.len() as u32,
+            RING_AT as u32, SLOTS, scene.bars, 0, scene.uniforms.len() as u32, scene.buffers.len() as u32, scene.textures.len() as u32,
             uniforms_at, buffers_at, textures_at,
         ];
         for v in fields {
             setup.extend_from_slice(&v.to_ne_bytes());
         }
-
-        // SAFETY: syscalls on descriptors made and owned here; the mapping
-        // is as long as the memory it maps
+        // SAFETY: syscalls on descriptors made and owned here; the mapping is
+        // as long as the memory it maps
         unsafe {
-            let memfd = libc::memfd_create(c"cavawall".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
-            if memfd < 0 {
+            let ring = libc::mmap(std::ptr::null_mut(), ring_size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, heights.as_raw_fd(), 0);
+            if ring == libc::MAP_FAILED {
                 return Err(io::Error::last_os_error());
             }
-            let memfd = OwnedFd::from_raw_fd(memfd);
-            if libc::ftruncate(memfd.as_raw_fd(), image.len() as libc::off_t) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // Sealed at its size: memory shrinking under the plugin's mapping
-            // would crash the compositor, so the plugin refuses it unsealed
-            if libc::fcntl(memfd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let map = libc::mmap(std::ptr::null_mut(), image.len(), libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, memfd.as_raw_fd(), 0);
-            if map == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-            std::ptr::copy_nonoverlapping(image.as_ptr(), map.cast::<u8>(), image.len());
             let frames = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK);
             if frames < 0 {
-                libc::munmap(map, image.len());
+                libc::munmap(ring, ring_size);
                 return Err(io::Error::last_os_error());
             }
             let frames = OwnedFd::from_raw_fd(frames);
-            send(self.socket.as_raw_fd(), &setup, &[memfd.as_raw_fd(), frames.as_raw_fd()]).inspect_err(|_| {
-                libc::munmap(map, image.len());
+            send(self.socket.as_raw_fd(), &setup, &[image.as_raw_fd(), heights.as_raw_fd(), frames.as_raw_fd()]).inspect_err(|_| {
+                libc::munmap(ring, ring_size);
             })?;
             self.unmap();
-            self.map = map.cast();
-            self.size = image.len();
+            self.ring = ring.cast();
+            self.ring_size = ring_size;
             self.frames = Some(frames);
         }
-        self.heights = heights as usize;
         self.bars = bars;
         self.sequence = 0;
         Ok(())
@@ -313,16 +353,16 @@ impl Link {
     #[expect(clippy::cast_ptr_alignment, reason = "the mapping is page-aligned and the sequence word sits at its start")]
     pub fn frame(&mut self, heights: &[u8]) {
         let Some(frames) = &self.frames else { return };
-        if self.map.is_null() || heights.len() < self.bars * 2 {
+        if self.ring.is_null() || heights.len() < self.bars * 2 {
             return;
         }
         let next = self.sequence + 1;
-        let slot = self.heights + (next % u64::from(SLOTS)) as usize * self.bars * 2;
+        let slot = RING_AT + (next % u64::from(SLOTS)) as usize * self.bars * 2;
         // SAFETY: the slot and the sequence word lie inside the mapping, made
         // for exactly this layout in `setup`; the plugin only reads them
         unsafe {
-            std::ptr::copy_nonoverlapping(heights.as_ptr(), self.map.add(slot), self.bars * 2);
-            (*self.map.cast::<AtomicU64>()).store(next, Ordering::Release);
+            std::ptr::copy_nonoverlapping(heights.as_ptr(), self.ring.add(slot), self.bars * 2);
+            (*self.ring.cast::<AtomicU64>()).store(next, Ordering::Release);
             let one = 1u64;
             libc::write(frames.as_raw_fd(), (&raw const one).cast(), 8);
         }

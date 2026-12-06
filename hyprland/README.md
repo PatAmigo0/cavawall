@@ -30,11 +30,13 @@ nested Hyprland on Mesa its resident memory fell from 61 to 11 MB.
 
 `protocol.hpp` is the whole contract. cavawall connects a sequenced-packet
 socket to `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.cavawall.sock`
-for each monitor and sends one `MSG_SETUP` on it with two descriptors
-attached: a memfd holding everything (shader sources, uniforms, storage
-buffers, textures, a ring of height slots) and an eventfd it writes after
-each frame. A new setup replaces the old; closing the socket clears the
-bars. A connection from another process replaces every one the last
+for each monitor and sends one `MSG_SETUP` on it with three descriptors
+attached: a memfd holding the scene (shader sources, uniforms, storage
+buffers, textures), a memfd holding a ring of height slots, and an eventfd
+it writes after each frame. cavawall closes the scene's memfd once sent and
+the plugin unmaps it once its GL objects hold what it carried, so the
+kernel frees it; only the heights stay mapped on both sides. A new setup
+replaces the old; closing the socket clears the bars. A connection from another process replaces every one the last
 process had, so one cavawall draws at a time. The plugin closes a socket
 when it refuses a setup or cannot build it, and cavawall goes back to its
 surface. It refuses a setup of another protocol version, whatever its
@@ -73,5 +75,8 @@ cavawall stops capture while none of its monitors shows anything.
   and draws on its surfaces.
 - [x] Capture pauses while every monitor is off; a setup with the same
   shaders reuses a compiled program.
+- [x] A scene's memory goes once GL holds it, an occluder mask's 4.6 MB on
+  a 1920x1200 curve among it: on two monitors in a nested Hyprland,
+  cavawall's resident memory fell from 18 to 6 MB and Hyprland's by 12 MB.
 - [x] Every monitor at once, one connection each, and every monitor
   transform: all eight match cavawall's own surface in a nested Hyprland.
