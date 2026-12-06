@@ -84,23 +84,29 @@ enum ServiceAction {
     Remove,
 }
 
+/// Where install and reinstall take the plugin from
+#[derive(clap::Args)]
+struct PluginSource {
+    /// Build a checkout's plugin and load it for this session, without hyprpm
+    #[arg(long)]
+    build: bool,
+    /// The checkout --build builds; by default the one this binary came from
+    #[arg(long, requires = "build")]
+    source: Option<PathBuf>,
+    /// The repository hyprpm clones
+    #[arg(long, default_value = env!("CARGO_PKG_REPOSITORY"))]
+    repo: String,
+    /// Print the commands and run none of them
+    #[arg(long)]
+    dry_run: bool,
+}
+
 #[derive(Subcommand)]
 enum PluginAction {
     /// Add it through hyprpm, so it loads at every login that runs `hyprpm reload`
-    Install {
-        /// Build a checkout's plugin and load it for this session, without hyprpm
-        #[arg(long)]
-        build: bool,
-        /// The checkout --build builds; by default the one this binary came from
-        #[arg(long, requires = "build")]
-        source: Option<PathBuf>,
-        /// The repository hyprpm clones
-        #[arg(long, default_value = env!("CARGO_PKG_REPOSITORY"))]
-        repo: String,
-        /// Print the commands and run none of them
-        #[arg(long)]
-        dry_run: bool,
-    },
+    Install(PluginSource),
+    /// Build the repository's newest commit through hyprpm and load it in place of the old
+    Reinstall(PluginSource),
     /// Unload it now and take it out of hyprpm
     Remove {
         /// Print the commands and run none of them
@@ -564,17 +570,21 @@ fn plugin(action: &PluginAction, (hyprland, niri): (bool, bool), json: bool) -> 
             print_lines(&lines, json);
             Ok(())
         }
-        PluginAction::Install { build, source, repo, dry_run } => {
-            let steps = if *build {
-                state.install_build(source.as_deref().unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR"))))?
+        PluginAction::Install(from) | PluginAction::Reinstall(from) => {
+            let steps = if from.build {
+                state.install_build(from.source.as_deref().unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR"))))?
+            } else if matches!(action, PluginAction::Reinstall(_)) {
+                state.reinstall(&from.repo)?
             } else {
-                state.install(repo)?
+                state.install(&from.repo)?
             };
             if steps.is_empty() {
-                println!("already loaded from hyprpm; `hyprpm update` rebuilds it when the repository moves on");
+                let built = state.built.as_deref().map_or_else(String::new, |h| format!(", built from commit {}", &h[..h.len().min(7)]));
+                println!("already added, enabled and loaded{built}; `cavawall plugin reinstall` builds the repository's newest commit");
+                say_presence(false);
                 return Ok(());
             }
-            run_plan(&steps, *dry_run)
+            run_plan(&steps, from.dry_run)
         }
         PluginAction::Remove { dry_run } => {
             let steps = state.remove();
@@ -605,7 +615,9 @@ fn hypr_state() -> HyprState {
     } else {
         None
     };
-    HyprState { loaded, hyprpm, listed, hyprpm_file: HyprState::hyprpm_file_for(&user_name()) }
+    let hyprpm_file = HyprState::hyprpm_file_for(&user_name());
+    let built = hyprpm_file.parent().and_then(|d| std::fs::read_to_string(d.join("state.toml")).ok()).and_then(|t| compositor::hyprpm_commit(&t));
+    HyprState { loaded, hyprpm, listed, hyprpm_file, built }
 }
 
 /// The login name hyprpm files its plugins under
@@ -644,10 +656,25 @@ fn run_plan(steps: &[Step], dry: bool) -> Result<(), String> {
                     return Err(format!("`{}` failed ({status})", compositor::shell_words(argv)));
                 }
             }
-            Step::Verify(file) if dry => println!("# then checks that Hyprland mapped {}", file.display()),
-            Step::Verify(file) => {
+            Step::Unload if dry => println!("# then unloads the cavawall plugin Hyprland has mapped, if any"),
+            Step::Unload => {
                 if let Some((loaded, _)) = hypr_state().loaded {
+                    let argv = ["hyprctl", "plugin", "unload", loaded.as_str()];
+                    println!("$ {}", compositor::shell_words(&argv.map(str::to_owned)));
+                    let status = Proc::new(argv[0]).args(&argv[1..]).stdin(Stdio::null()).status().map_err(|e| format!("cannot run hyprctl: {e}"))?;
+                    if !status.success() {
+                        return Err(format!("unloading {loaded} failed ({status})"));
+                    }
+                }
+            }
+            Step::Verify(file) if dry => println!("# then checks that Hyprland mapped {} and cavawall draws through it", file.display()),
+            Step::Verify(file) => {
+                if let Some((loaded, replaced)) = hypr_state().loaded {
+                    if replaced {
+                        return Err(format!("Hyprland still runs the build of {loaded} it loaded before; `hyprctl plugin unload {loaded}` and install again"));
+                    }
                     println!("loaded {loaded}");
+                    say_presence(true);
                     continue;
                 }
                 // Loading it directly names the reason a reload kept quiet about
@@ -661,6 +688,32 @@ fn run_plan(steps: &[Step], dry: bool) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// What the running cavawall makes of the plugin: drawing through it, or
+/// why not. After a load, once it has had time to start over and connect
+fn say_presence(after_load: bool) {
+    let presence = || request(&Request::Status).ok()?.data?.get("plugin")?.as_str().map(str::to_owned);
+    let mut said = presence();
+    for _ in 0..if after_load { 25 } else { 0 } {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        said = presence();
+        // Before the new image connects, it says the plugin loaded since
+        if said.as_deref().is_some_and(|p| !p.starts_with("loaded since") && !p.starts_with("unloaded")) {
+            break;
+        }
+    }
+    let Some(said) = said else { return };
+    println!("cavawall: {said}");
+    // "protocol version 4, this plugin speaks 5": the older side is rebuilt
+    let versions: Vec<u32> = said.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
+    if said.contains("protocol version") && versions.len() >= 2 {
+        if versions[0] < versions[1] {
+            println!("this cavawall is older than the plugin: rebuild and install cavawall, and it connects at its next start");
+        } else {
+            println!("the plugin is older than this cavawall: `cavawall plugin reinstall` builds the repository's newest commit");
+        }
+    }
 }
 
 fn print_lines(lines: &[(&str, String)], json: bool) {

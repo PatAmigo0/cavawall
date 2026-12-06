@@ -194,7 +194,7 @@ cavawall move DP-1  # move to another monitor; no name picks automatically
 cavawall disable    # no bars on this wallpaper; enable brings them back
 cavawall stop       # clear and exit
 cavawall log        # what happened; log watch follows it live, log last-exit says why it last stopped
-cavawall plugin     # install, remove or check the compositor plugin (Hyprland)
+cavawall plugin     # install, reinstall, remove or check the compositor plugin (Hyprland)
 cavawall help       # everything else
 ```
 

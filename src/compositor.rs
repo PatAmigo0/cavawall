@@ -130,6 +130,18 @@ pub struct HyprState {
     pub listed: Option<bool>,
     /// Where hyprpm keeps the plugin it builds
     pub hyprpm_file: PathBuf,
+    /// The commit hyprpm built it from, as its state file says
+    pub built: Option<String>,
+}
+
+/// The commit in hyprpm's state file for a repository: `hash = '<sha>'`
+#[must_use]
+pub fn hyprpm_commit(state: &str) -> Option<String> {
+    state.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        let v = v.trim().trim_matches(|c| c == '\'' || c == '"');
+        (k.trim() == "hash" && !v.is_empty()).then(|| v.to_owned())
+    })
 }
 
 /// One thing a plan does
@@ -137,6 +149,9 @@ pub struct HyprState {
 pub enum Step {
     /// A command, run as written; `terminal` when it may ask for a password
     Run { argv: Vec<String>, terminal: bool },
+    /// Whatever cavawall plugin Hyprland has mapped by then goes. It maps a
+    /// file once, so a new build at the same path loads only after the old
+    Unload,
     /// The plugin has to be loaded by now. If it is not, loading this file
     /// directly says why: `hyprpm reload` can report a plugin loaded that
     /// Hyprland refused
@@ -155,7 +170,8 @@ impl HyprState {
     }
 
     /// Install through hyprpm, so the plugin loads again at every login that
-    /// runs `hyprpm reload`
+    /// runs `hyprpm reload`. Nothing to do once it is added, enabled and
+    /// loaded: `reinstall` builds a newer commit
     ///
     /// # Errors
     /// hyprpm is not installed
@@ -163,21 +179,46 @@ impl HyprState {
         if !self.hyprpm {
             return Err("hyprpm is not installed; `cavawall plugin install --build` builds a checkout's plugin and loads it for this session".to_owned());
         }
-        let mut steps = Vec::new();
-        match self.listed {
-            None => steps.extend([run(&["hyprpm", "add", repo], true), run(&["hyprpm", "enable", PLUGIN_NAME], true)]),
-            Some(false) => steps.push(run(&["hyprpm", "enable", PLUGIN_NAME], true)),
-            Some(true) => {}
-        }
         let hyprpm_file = self.hyprpm_file.to_string_lossy();
-        match &self.loaded {
-            // Loaded from hyprpm and nothing to add: nothing to do
-            Some((file, false)) if *file == hyprpm_file && steps.is_empty() => return Ok(steps),
-            // Another build, from a checkout: one plugin of a name at a time
-            Some((file, _)) if *file != hyprpm_file => steps.push(run(&["hyprctl", "plugin", "unload", file], false)),
-            _ => {}
+        let current = self.loaded.as_ref().is_some_and(|(file, replaced)| *file == hyprpm_file && !replaced);
+        if self.listed == Some(true) && current {
+            return Ok(Vec::new());
+        }
+        let mut steps = Vec::new();
+        if self.listed.is_none() {
+            steps.push(run(&["hyprpm", "add", repo], true));
+        }
+        // A checkout's build, or an older one of hyprpm's, goes first
+        steps.push(Step::Unload);
+        if self.listed != Some(true) {
+            steps.push(run(&["hyprpm", "enable", PLUGIN_NAME], true));
         }
         steps.extend([run(&["hyprpm", "reload", "-n"], false), Step::Verify(self.hyprpm_file.clone())]);
+        Ok(steps)
+    }
+
+    /// Build the repository's newest commit through hyprpm and load it in
+    /// place of whatever is loaded. hyprpm builds a repository when it is
+    /// added, and `update` rebuilds every repository it has: out and back in
+    /// builds this one alone
+    ///
+    /// # Errors
+    /// hyprpm is not installed
+    pub fn reinstall(&self, repo: &str) -> Result<Vec<Step>, String> {
+        if !self.hyprpm {
+            return Err("hyprpm is not installed; `cavawall plugin reinstall --build` builds a checkout's plugin and loads it for this session".to_owned());
+        }
+        let mut steps = Vec::new();
+        if self.listed.is_some() {
+            steps.push(run(&["hyprpm", "remove", PLUGIN_NAME], true));
+        }
+        steps.extend([
+            run(&["hyprpm", "add", repo], true),
+            Step::Unload,
+            run(&["hyprpm", "enable", PLUGIN_NAME], true),
+            run(&["hyprpm", "reload", "-n"], false),
+            Step::Verify(self.hyprpm_file.clone()),
+        ]);
         Ok(steps)
     }
 
@@ -191,12 +232,12 @@ impl HyprState {
             return Err(format!("no plugin source in {}; --source names a cavawall checkout", source.display()));
         }
         let file = dir.join(PLUGIN_FILE);
-        let mut steps = vec![run(&["make", "-C", &dir.to_string_lossy(), "all"], false)];
-        if let Some((loaded, _)) = &self.loaded {
-            steps.push(run(&["hyprctl", "plugin", "unload", loaded], false));
-        }
-        steps.extend([run(&["hyprctl", "plugin", "load", &file.to_string_lossy()], false), Step::Verify(file)]);
-        Ok(steps)
+        Ok(vec![
+            run(&["make", "-C", &dir.to_string_lossy(), "all"], false),
+            Step::Unload,
+            run(&["hyprctl", "plugin", "load", &file.to_string_lossy()], false),
+            Step::Verify(file),
+        ])
     }
 
     /// Unload it now and take it out of hyprpm, whichever applies
@@ -227,6 +268,9 @@ impl HyprState {
             (true, Some(false)) => "added, disabled",
         };
         let mut lines = vec![("loaded", loaded), ("hyprpm", hyprpm.to_owned())];
+        if let Some(hash) = self.built.as_deref().filter(|_| self.listed.is_some()) {
+            lines.push(("built", format!("from commit {}; `cavawall plugin reinstall` builds the newest", &hash[..hash.len().min(7)])));
+        }
         let hint = match (&self.loaded, self.listed) {
             (None, Some(true)) => Some(format!(
                 "enabled but not loaded: `hyprpm reload -n` loads it; if it stays out, `hyprctl plugin load {}` says why, and a version mismatch wants `hyprpm update -f`",
@@ -270,6 +314,7 @@ mod tests {
             hyprpm: true,
             listed,
             hyprpm_file: HyprState::hyprpm_file_for("u"),
+            built: None,
         }
     }
 
@@ -278,6 +323,7 @@ mod tests {
             .iter()
             .map(|s| match s {
                 Step::Run { argv, .. } => shell_words(argv),
+                Step::Unload => "unload".to_owned(),
                 Step::Verify(file) => format!("verify {}", file.display()),
             })
             .collect()
@@ -306,22 +352,42 @@ mod tests {
             argvs(&state(None, None).install("https://example.org/cavawall").unwrap()),
             [
                 "hyprpm add https://example.org/cavawall",
+                "unload",
                 "hyprpm enable cavawall",
                 "hyprpm reload -n",
                 "verify /var/cache/hyprpm/u/cavawall/cavawall.so"
             ]
         );
-        assert_eq!(argvs(&state(None, Some(false)).install("r").unwrap())[0], "hyprpm enable cavawall", "added before: enable only");
+        assert_eq!(argvs(&state(None, Some(false)).install("r").unwrap())[..2], ["unload", "hyprpm enable cavawall"], "added before: enable");
         assert!(state(Some("/var/cache/hyprpm/u/cavawall/cavawall.so"), Some(true)).install("r").unwrap().is_empty(), "nothing left to do");
         assert!(HyprState { hyprpm: false, ..state(None, None) }.install("r").is_err(), "no hyprpm, no route");
     }
 
-    /// A checkout's build loaded by hand goes before hyprpm loads its own
+    /// A checkout's build, or one hyprpm rebuilt since it loaded, goes before
+    /// hyprpm loads its own
     #[test]
-    fn install_unloads_a_build_from_elsewhere() {
-        let steps = argvs(&state(Some("/home/u/cavawall/hyprland/cavawall.so"), Some(true)).install("r").unwrap());
-        assert_eq!(steps[0], "hyprctl plugin unload /home/u/cavawall/hyprland/cavawall.so");
-        assert_eq!(steps[1], "hyprpm reload -n");
+    fn install_loads_hyprpm_s_build_in_place_of_another() {
+        assert_eq!(argvs(&state(Some("/home/u/cavawall/hyprland/cavawall.so"), Some(true)).install("r").unwrap())[..2], ["unload", "hyprpm reload -n"]);
+        let stale = HyprState { loaded: Some(("/var/cache/hyprpm/u/cavawall/cavawall.so".to_owned(), true)), ..state(None, Some(true)) };
+        assert_eq!(argvs(&stale.install("r").unwrap())[0], "unload");
+    }
+
+    /// hyprpm built an added repository once, from the commit it had then:
+    /// reinstalling builds the newest, whatever is enabled or loaded
+    #[test]
+    fn reinstall_builds_the_newest_commit() {
+        for listed in [Some(true), Some(false)] {
+            let steps = argvs(&state(Some("/var/cache/hyprpm/u/cavawall/cavawall.so"), listed).reinstall("r").unwrap());
+            assert_eq!(steps, ["hyprpm remove cavawall", "hyprpm add r", "unload", "hyprpm enable cavawall", "hyprpm reload -n", "verify /var/cache/hyprpm/u/cavawall/cavawall.so"], "{listed:?}");
+        }
+        assert_eq!(argvs(&state(None, None).reinstall("r").unwrap())[0], "hyprpm add r", "never added: nothing to remove");
+    }
+
+    #[test]
+    fn hyprpm_s_state_names_the_commit_it_built() {
+        let state = "[cavawall]\nenabled = true\n\n[repository]\nauthor = 'PatAmigo0'\nhash = 'b8aabcc020adb20bdd737e5e60f19be569fef962'\nname = 'cavawall'\n";
+        assert_eq!(hyprpm_commit(state).as_deref(), Some("b8aabcc020adb20bdd737e5e60f19be569fef962"));
+        assert_eq!(hyprpm_commit("[repository]\nhash = ''\n"), None);
     }
 
     #[test]
@@ -347,7 +413,7 @@ mod tests {
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
         let steps = argvs(&state(Some("/old/cavawall.so"), None).install_build(here).unwrap());
         assert!(steps[0].starts_with("make -C ") && steps[0].ends_with("/hyprland all"), "{}", steps[0]);
-        assert_eq!(steps[1], "hyprctl plugin unload /old/cavawall.so");
+        assert_eq!(steps[1], "unload", "whatever is loaded when the build is done");
         assert!(steps[2].starts_with("hyprctl plugin load ") && steps[2].ends_with("/hyprland/cavawall.so"));
         assert!(state(None, None).install_build(Path::new("/nonexistent")).is_err());
     }
