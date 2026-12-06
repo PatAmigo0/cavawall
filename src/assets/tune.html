@@ -1699,17 +1699,47 @@ function buildSound() {
 
   host.insertAdjacentHTML('beforeend', '<p class=note>Saving restarts the audio with these settings.</p>');
 
-  // Display: which monitor, and what a fullscreen window does to it
+  // Display: which monitors, and what a fullscreen window does to one
   s = section('Display', '', 'every wallpaper', host);
   const outs = (S.ctx.status && S.ctx.status.outputs) || [];
   const cur = gVal('general', 'preferred_output', '');
-  gSelect(s, 'Monitor', 'general', 'preferred_output',
-    [['', 'Automatic (external first)'], ...[...new Set([...outs, ...(cur ? [cur] : [])])].map(o => [o, o])], '');
+  const every = () => gVal('general', 'outputs', 'one') === 'all';
+  // One select over two keys: `outputs = "all"`, or one monitor by name
+  const monitor = document.createElement('div'); monitor.className = 'row';
+  const named = [...new Set([...outs, ...(cur ? [cur] : [])])];
+  monitor.innerHTML = `<label>Monitor</label><select style="grid-column:2/4"><option value="">Automatic (external first)</option><option value="*">Every monitor</option>${named.map(o => `<option value="${escapeHtml(o)}">${escapeHtml(o)}</option>`).join('')}</select>`;
+  const monitorSel = monitor.querySelector('select');
+  ROWS.push(() => { monitorSel.value = every() ? '*' : gVal('general', 'preferred_output', ''); });
+  monitorSel.onchange = () => {
+    snapshot();
+    const all = monitorSel.value === '*';
+    gSet('general', 'outputs', all ? 'all' : null);
+    gSet('general', 'preferred_output', all || !monitorSel.value ? null : monitorSel.value);
+    syncFields(); commit();
+  };
+  s.appendChild(monitor);
+  // A chip per monitor drawn on, off to leave it out; a skipped monitor not
+  // plugged in now keeps its chip, so it can come back
+  const skipped = () => gVal('general', 'skip_outputs', []);
+  const drawnOn = document.createElement('div'); s.appendChild(drawnOn);
+  for (const o of [...new Set([...outs, ...skipped()])])
+    chip(drawnOn, o, () => !skipped().includes(o), on => {
+      const rest = skipped().filter(x => x !== o);
+      gSet('general', 'skip_outputs', on ? (rest.length ? rest : null) : [...rest, o]);
+    }, `Draw on ${o}`);
+  const perMonitor = gSelect(s, 'Settings', 'general', 'output_settings',
+    [['wallpaper', "Each monitor's own wallpaper's"], ['same', 'The same on every monitor']], 'wallpaper').parentElement;
+  ROWS.push(() => { drawnOn.style.display = perMonitor.style.display = every() ? '' : 'none'; });
   gSelect(s, 'GPU driver', 'general', 'gl_driver',
     [['', 'Find it (loads every driver)'], ['nvidia', 'NVIDIA only'], ['mesa', 'Mesa only (Intel, AMD)']], '');
   gSelect(s, 'Fullscreen', 'general', 'on_fullscreen',
     [['ignore', 'Keep drawing'], ['move', 'Move to a free monitor'], ['pause', 'Pause']], 'ignore');
-  s.insertAdjacentHTML('beforeend', '<p class=note>Moving or pausing hides the bars and suspends cava while a fullscreen window covers the monitor.</p>');
+  const coverNote = document.createElement('p'); coverNote.className = 'note'; s.appendChild(coverNote);
+  ROWS.push(() => {
+    coverNote.textContent = every()
+      ? 'On every monitor, moving or pausing both hide the bars on the monitor a fullscreen window covers; cava waits once none is left.'
+      : 'Moving or pausing hides the bars and suspends cava while a fullscreen window covers the monitor.';
+  });
   gSelect(s, 'Wallpaper', 'wallpaper', 'source', [['caelestia', 'Caelestia'], ['swww', 'swww'], ['waypaper', 'waypaper'], ['file', 'A file with its path'], ['command', 'A command']], 'caelestia', () => syncFields());
   const wpPath = gText(s, 'Path', 'wallpaper', 'path', 'file holding the path');
   const wpCmd = gText(s, 'Command', 'wallpaper', 'command', 'prints the path', true);
@@ -2546,7 +2576,7 @@ function live(st) {
   const on = st && st.pid;
   $('liveDot').className = 'dot ' + (on ? (st.disabled ? '' : 'on') : 'off');
   $('liveText').textContent = !on ? 'cavawall is not running' : st.disabled ? 'cavawall · off on this wallpaper'
-    : `cavawall · ${st.mode} · ${st.bars} bars from ${st.bars_from || '?'}${st.placed_on ? ' · ' + st.placed_on : ''}`;
+    : `cavawall · ${st.mode} · ${st.bars} bars from ${st.bars_from || '?'}${(st.views || []).length > 1 ? ' · ' + st.views.map(v => v.output).join(', ') : st.placed_on ? ' · ' + st.placed_on : ''}`;
 }
 function refreshLive() { fetch('/context').then(r => r.json()).then(c => { S.ctx.status = c.status; live(c.status); }).catch(() => {}); }
 setInterval(() => { if (!document.hidden) refreshLive(); }, 10000);
