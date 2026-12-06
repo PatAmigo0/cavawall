@@ -329,13 +329,14 @@ impl CurveDamage {
 }
 
 /// Boxes covering every curve bar that moved, in surface pixels from the top
-/// left: per bucket of neighbouring bars, the box their tips moved through.
+/// left: per bucket of neighbouring bars and side of the path, the box their
+/// tips moved through.
 /// None when no layout is held yet, for the whole surface
 pub(crate) fn curve_damage_rects(frame: &[u16], prev: &[u16], map: &CurveDamage, out: &mut [[i32; 4]]) -> Option<usize> {
     if map.bars.is_empty() {
         return None;
     }
-    let mut boxes = [[f32::MAX, f32::MAX, f32::MIN, f32::MIN]; DAMAGE_BUCKETS];
+    let mut boxes = [[f32::MAX, f32::MAX, f32::MIN, f32::MIN]; DAMAGE_RECTS];
     let sides: &[f32] = if map.shape.mirror { &[1.0, -1.0] } else { &[1.0] };
     for (((&new, &old), bar), &b) in frame.iter().zip(prev).zip(map.bars.iter()).zip(map.bucket_of.iter()) {
         if new == old {
@@ -345,8 +346,8 @@ pub(crate) fn curve_damage_rects(frame: &[u16], prev: &[u16], map: &CurveDamage,
         // the colour follows the height
         let lo = if map.shape.whole_bar { 0.0 } else { f32::from(new.min(old)) * BAR_UNIT };
         let hi = f32::from(new.max(old)) * BAR_UNIT;
-        let bx = &mut boxes[b as usize & DAMAGE_MASK];
-        for &side in sides {
+        for (s, &side) in sides.iter().enumerate() {
+            let bx = &mut boxes[(b as usize * sides.len() + s) & (DAMAGE_RECTS - 1)];
             for h in [lo * side, hi * side] {
                 for base in bar.base {
                     let (x, y) = (fma(bar.reach[0], h, base[0]), fma(bar.reach[1], h, base[1]));
@@ -382,6 +383,10 @@ const fn snap(v: f32, up: bool) -> i32 {
 
 /// The grid damage rect edges snap to along a bar, in pixels
 const DAMAGE_GRID: i32 = 16;
+
+/// The most damage boxes one frame sends: mirrored curve bars take a box per
+/// side of the path for each bucket
+pub const DAMAGE_RECTS: usize = DAMAGE_BUCKETS * 2;
 
 /// The smallest height change, in raw cava units, that can move a bar edge a
 /// whole pixel on a surface whose longest bar spans `extent_px` pixels

@@ -25,8 +25,8 @@ const T_RGBA8: u32 = 2;
 /// Slots in the ring: the plugin reads every frame since it last looked
 /// while the next one fills
 const SLOTS: u32 = 8;
-/// Damage boxes a slot carries, one per damage bucket
-const RECTS: usize = crate::render::DAMAGE_BUCKETS;
+/// Damage boxes a slot carries, as many as a frame sends
+const RECTS: usize = crate::render::DAMAGE_RECTS;
 /// A slot's damage: a u32 count, a u32 of padding, then the boxes
 const DAMAGE_RECORD: usize = 8 + RECTS * 16;
 /// A damage count meaning the whole region

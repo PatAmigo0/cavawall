@@ -243,7 +243,7 @@ impl View {
 
     /// What moved since the last frame, as boxes in this view's pixels from
     /// its top left; None for all of it
-    pub fn moved_rects(&self, look: &Look, out: &mut [[i32; 4]; render::DAMAGE_BUCKETS]) -> Option<usize> {
+    pub fn moved_rects(&self, look: &Look, out: &mut [[i32; 4]; render::DAMAGE_RECTS]) -> Option<usize> {
         match look.mode {
             Mode::Bars => {
                 let mut flat = [0; render::DAMAGE_BUCKETS * 4];

@@ -824,7 +824,7 @@ impl AppState {
         // The compositor draws: hand over the heights and what they moved, and
         // the next frame is owed at once, with no callback to wait for
         if v.link.is_some() {
-            let mut boxes = [[0; 4]; render::DAMAGE_BUCKETS];
+            let mut boxes = [[0; 4]; render::DAMAGE_RECTS];
             let moved = if v.force_full_damage { None } else { v.moved_rects(look, &mut boxes) };
             if let Some(link) = &mut v.link {
                 link.frame(&look.frame, moved.map(|n| &boxes[..n]));
@@ -838,7 +838,7 @@ impl AppState {
         let mask = if v.mask_owed && v.gl.as_ref().is_some_and(|g| g.mask_texture != 0) { v.mask(look) } else { None };
         v.mask_owed = false;
         // Worked out before the GL state is borrowed for the draw
-        let mut boxes = [[0; 4]; render::DAMAGE_BUCKETS];
+        let mut boxes = [[0; 4]; render::DAMAGE_RECTS];
         let moved = if gpu.as_ref().is_some_and(|g| g.swap_damage.is_some()) && !v.force_full_damage { v.moved_rects(look, &mut boxes) } else { None };
         let (Some(gpu), Some(vgl), Some(lgl)) = (gpu.as_mut(), v.gl.as_mut(), look.gl.as_ref()) else { return };
         gpu.make_current(v.id, vgl.egl_surface);
@@ -876,7 +876,7 @@ impl AppState {
         // on the next commit, which the swap provides
         v.surface.frame(qh, FrameCallbackData(v.surface.clone()));
         v.frame_pending = true;
-        let mut rects = [0 as egl::Int; render::DAMAGE_BUCKETS * 4];
+        let mut rects = [0 as egl::Int; render::DAMAGE_RECTS * 4];
         let len = match moved {
             Some(n) if n > 0 => {
                 // EGL counts rows from the bottom

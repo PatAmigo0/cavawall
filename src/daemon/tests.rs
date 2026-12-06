@@ -622,7 +622,7 @@ fn a_moved_curve_bar_damages_only_where_its_tip_went() {
     let bar = |x: f32| curve::Bar { pos: [x, 0.0], normal: [0.0, 1.0], reach: 0.5, width: 0.1, ..Default::default() };
     let bars = [bar(-0.5), bar(0.5)];
     let (prev, frame) = ([0u16, 30_000], [0u16, 32_000]);
-    let mut out = [[0; 4]; render::DAMAGE_BUCKETS];
+    let mut out = [[0; 4]; render::DAMAGE_RECTS];
     let map = CurveDamage::new(&bars, 2.0, (200, 100), (0, 0), (200, 100), render::DamageShape::default());
     assert_eq!(curve_damage_rects(&frame, &prev, &map, &mut out), Some(1));
     let [x, y, w, h] = out[0];
@@ -632,8 +632,8 @@ fn a_moved_curve_bar_damages_only_where_its_tip_went() {
     assert_eq!(curve_damage_rects(&prev, &prev, &map, &mut out), Some(0), "nothing moved");
 
     let mirrored = CurveDamage::new(&bars, 2.0, (200, 100), (0, 0), (200, 100), render::DamageShape { mirror: true, ..Default::default() });
-    assert_eq!(curve_damage_rects(&frame, &prev, &mirrored, &mut out), Some(1));
-    let [_, y, _, h] = out[0];
-    assert!(y <= 37 && y + h >= 63, "the tip reflected below the path too: {:?}", out[0]);
+    assert_eq!(curve_damage_rects(&frame, &prev, &mirrored, &mut out), Some(2), "a box per side");
+    assert!(out[0][1] <= 37 && out[0][1] + out[0][3] >= 39, "the tip above the path: {:?}", out[0]);
+    assert!(out[1][1] <= 61 && out[1][1] + out[1][3] >= 63, "its reflection below: {:?}", out[1]);
     assert_eq!(curve_damage_rects(&frame, &prev, &CurveDamage::default(), &mut out), None, "no layout yet: all of it");
 }
