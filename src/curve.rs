@@ -430,9 +430,12 @@ pub fn occluder_floor_into(floor: &mut Vec<f32>, own: &mut Vec<f32>, occluders: 
             (m[0].clamp(0.0, 1.0), 1.0 - m[1].clamp(0.0, 1.0))
         });
         let pts: Vec<(f32, f32)> = pts.collect();
-        // Joins round outward, so no bucket between segments is missed; the
-        // outline's own ends round inward, past which it hides nothing
-        let (x0, x1) = pts.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
+        // Only between its own ends, where it closes down to the bottom edge:
+        // a stretch hooking back past an end hides nothing below it. Joins
+        // round outward, so no bucket between segments is missed; the ends
+        // round inward
+        let (Some(first), Some(end)) = (pts.first(), pts.last()) else { continue };
+        let (x0, x1) = (first.0.min(end.0), first.0.max(end.0));
         let (first, end) = (((x0 * last).ceil() as usize).min(HORIZON_BUCKETS - 1), (x1 * last).floor() as usize);
         for w in pts.windows(2) {
             let (a, b) = (w[0], w[1]);
@@ -1254,6 +1257,36 @@ mod tests {
         occluder_mask_into(&mut mask, &mut scratch, &shapes, Fit::STRETCH, (64, 48), ([1.0, 1.0], [0.0, 0.0]));
         assert_eq!(mask[2 * 64 + 32] & 1, 1, "under the skyline, near the bottom row");
         assert_eq!(mask[46 * 64 + 32], 0, "above everything, near the top");
+    }
+
+    /// The floor never claims a texel the mask leaves visible, an outline that
+    /// hooks back past its own end included: below the hook nothing is hidden
+    #[test]
+    fn the_floor_stays_inside_the_mask() {
+        let point = |x, y| Control { x, y, scale: 1.0, angle: None, tension: 0.0 };
+        let hook = Occluder { points: vec![point(0.25, 0.5), point(0.10, 0.4), point(0.80, 0.5)].into(), closed: false };
+        let ridge = Occluder { points: vec![point(0.0, 0.6), point(0.5, 0.4), point(1.0, 0.7)].into(), closed: false };
+        let back = Occluder { points: vec![point(0.9, 0.55), point(0.3, 0.45), point(0.6, 0.65), point(0.2, 0.5)].into(), closed: false };
+        let (w, h) = (200u32, 120u32);
+        for shape in [hook.clone(), ridge, back] {
+            let set = [shape];
+            let floor = occluder_floor(&set, 1, Fit::STRETCH);
+            let (mut mask, mut scratch) = (Vec::new(), Vec::new());
+            occluder_mask_into(&mut mask, &mut scratch, &set, Fit::STRETCH, (w, h), ([1.0, 1.0], [0.0, 0.0]));
+            let last = (HORIZON_BUCKETS - 1) as f32;
+            for col in 0..w {
+                let x = (col as f32 + 0.5) / w as f32;
+                let f = floor[(x * last).round() as usize];
+                // Texel rows wholly below the floor, a row of slack for the edge
+                let below = (f * h as f32 - 1.0).floor().max(0.0) as u32;
+                for row in 0..below {
+                    assert_eq!(mask[(row * w + col) as usize] & 1, 1, "texel ({col}, {row}) under a floor of {f} at x {x}");
+                }
+            }
+        }
+        let floor = occluder_floor(&[hook], 1, Fit::STRETCH);
+        assert_eq!(floor[(0.15 * (HORIZON_BUCKETS - 1) as f32) as usize], 0.0, "under the hook, past the outline's start");
+        assert!(floor[(0.5 * (HORIZON_BUCKETS - 1) as f32) as usize] > 0.4, "between its ends");
     }
 
     /// The surface may stop at an occluder's floor only where every bar is cut
