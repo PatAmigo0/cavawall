@@ -17,12 +17,22 @@ uniform float RadialSpan;
 // stage indexes the gradient by this instead of gl_FragCoord.y
 out float vRadial;
 #ifdef GRADIENT_ROW
-// 0 at twelve o'clock, 1 all the way round
+// As the fragment stage declares it, which linking requires
+layout(std430, binding = 0) readonly buffer GradientColors {
+    int gradient_colors_size;
+    float stop_span;
+    int last_pair;
+    vec4 gradient_colors[];
+};
 uniform float InvCount;
-out float vAlong;
+// The palette position in stops: 0 at twelve o'clock, the last stop all the
+// way round
+out float vStop;
 #endif
 #ifdef REVEAL_PULSE
-flat out float vPeak;
+uniform float RevealMix;
+// The image's share, by the bar's height
+flat out float vReveal;
 #endif
 void main() {
     float theta = fma(AngleStep, float(gl_InstanceID), fma(corner.x, 2.0, -1.0) * AngularHalf);
@@ -32,9 +42,9 @@ void main() {
     // spectrum then reads clockwise from twelve o'clock
     gl_Position = vec4(r * sin(theta), r * cos(theta), 0.0, 1.0);
 #ifdef GRADIENT_ROW
-    vAlong = (float(gl_InstanceID) + corner.x) * InvCount;
+    vStop = (float(gl_InstanceID) + corner.x) * InvCount * stop_span;
 #endif
 #ifdef REVEAL_PULSE
-    vPeak = height;
+    vReveal = RevealMix * smoothstep(0.1, 0.8, height);
 #endif
 }

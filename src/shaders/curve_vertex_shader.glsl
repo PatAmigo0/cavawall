@@ -30,9 +30,9 @@ uniform vec2 Aspect;
 out float vRadial;
 flat out uint vMask;
 #ifdef GRADIENT_ROW
-// 0 at the first bar, 1 at the last
 uniform float InvCount;
-out float vAlong;
+// The palette position in stops: 0 at the first bar, the last stop at the last
+out float vStop;
 #endif
 #ifdef PATH_PALETTES
 // Paths with palettes of their own. Per bar: x = its palette's first stop,
@@ -46,17 +46,21 @@ flat out float vSpan;
 flat out int vLast;
 #ifdef MATTE
 // Every palette's mean follows its last stop
+flat out vec3 vMatte;
+#endif
+#endif
+#if defined(GRADIENT_ROW) || (defined(PATH_PALETTES) && defined(MATTE))
 layout(std430, binding = 0) readonly buffer GradientColors {
     int gradient_colors_size;
     float stop_span;
     int last_pair;
     vec4 gradient_colors[];
 };
-flat out vec3 vMatte;
-#endif
 #endif
 #ifdef REVEAL_PULSE
-flat out float vPeak;
+uniform float RevealMix;
+// The image's share, by the bar's height
+flat out float vReveal;
 #endif
 #ifdef ROUND
 // The output in pixels, which width and reach are fractions of
@@ -100,12 +104,12 @@ void main() {
 #endif
 #ifdef GRADIENT_ROW
 #ifdef PATH_PALETTES
-    vAlong = fma(corner.x, pal.w, pal.z);
+    vStop = fma(corner.x, pal.w, pal.z) * pal.y;
 #else
-    vAlong = (float(gl_InstanceID) + corner.x) * InvCount;
+    vStop = (float(gl_InstanceID) + corner.x) * InvCount * stop_span;
 #endif
 #endif
 #ifdef REVEAL_PULSE
-    vPeak = height;
+    vReveal = RevealMix * smoothstep(0.1, 0.8, height);
 #endif
 }

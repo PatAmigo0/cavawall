@@ -28,17 +28,19 @@ uniform float Opacity;
 // the CPU from where the surface sits and how the image crops onto the output
 uniform sampler2D Reveal;
 uniform vec4 RevealMap;
+#ifndef REVEAL_PULSE
 uniform float RevealMix;
 #endif
+#endif
 #ifdef GRADIENT_ROW
-in float vAlong;
+in float vStop;
 #endif
 #ifdef BLOCKS
 // Segments a full bar is split into
 uniform float Blocks;
 #endif
 #ifdef REVEAL_PULSE
-flat in float vPeak;
+flat in float vReveal;
 #endif
 out vec4 fragColor;
 void main() {
@@ -51,7 +53,7 @@ void main() {
     }
 #endif
 #ifdef GRADIENT_ROW
-    float findex = vAlong * stop_span;
+    float findex = vStop;
 #else
     float findex = t * stop_span;
 #endif
@@ -66,7 +68,7 @@ void main() {
 #endif
 #ifdef REVEAL
 #ifdef REVEAL_PULSE
-    float reveal = RevealMix * smoothstep(0.1, 0.8, vPeak);
+    float reveal = vReveal;
 #else
     float reveal = RevealMix;
 #endif

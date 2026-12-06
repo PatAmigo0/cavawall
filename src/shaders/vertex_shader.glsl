@@ -16,12 +16,22 @@ uniform float Grow;
 // way the row grows: a quiet bar shows only the first stops
 out float vLevel;
 #ifdef GRADIENT_ROW
-// 0 at the first bar's left edge, 1 at the last bar's right
+// As the fragment stage declares it, which linking requires
+layout(std430, binding = 0) readonly buffer GradientColors {
+    int gradient_colors_size;
+    float stop_span;
+    int last_pair;
+    vec4 gradient_colors[];
+};
 uniform float InvCount;
-out float vAlong;
+// The palette position in stops: 0 at the first bar's left edge, the last
+// stop at the last bar's right
+out float vStop;
 #endif
 #ifdef REVEAL_PULSE
-flat out float vPeak;
+uniform float RevealMix;
+// The image's share, by the bar's height
+flat out float vReveal;
 #endif
 #ifdef ROUND
 // The surface in pixels, so the rounding can be done in pixels
@@ -43,10 +53,10 @@ void main() {
     gl_Position = vec4(x, Grow * fma(vLevel, 2.0, -1.0), 0.0, 1.0);
 #endif
 #ifdef GRADIENT_ROW
-    vAlong = (float(gl_InstanceID) + corner.x) * InvCount;
+    vStop = (float(gl_InstanceID) + corner.x) * InvCount * stop_span;
 #endif
 #ifdef REVEAL_PULSE
-    vPeak = height;
+    vReveal = RevealMix * smoothstep(0.1, 0.8, height);
 #endif
 #ifdef ROUND
 #ifdef MIRROR
