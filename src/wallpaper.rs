@@ -130,20 +130,97 @@ pub fn watch_target() -> Option<(PathBuf, Option<String>)> {
     }
 }
 
-/// The first image in `swww query`'s output:
-/// "eDP-1: 1920x1080, scale: 1, currently displaying: image: /path"
-#[must_use]
-pub fn parse_swww(out: &str) -> Option<PathBuf> {
-    out.lines().find_map(|l| l.split_once("image: ").map(|(_, p)| expand(p.trim())))
+/// What each output shows, from one read of the source
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Shown {
+    /// What an output the source does not name shows: its only image, or
+    /// the one it gives every monitor
+    pub fallback: Option<PathBuf>,
+    pub named: Vec<(String, PathBuf)>,
 }
 
-/// waypaper's `wallpaper = <path>`; with several monitors listed, the first
+impl Shown {
+    /// The wallpaper on `output`
+    #[must_use]
+    pub fn on(&self, output: &str) -> Option<&Path> {
+        self.named.iter().find(|(n, _)| n == output).map(|(_, p)| p.as_path()).or(self.fallback.as_deref())
+    }
+}
+
+/// Every output's wallpaper. Caelestia, a file and a command name one image
+/// for every monitor; swww and waypaper can name one per monitor
+#[must_use]
+pub fn shown() -> Shown {
+    match source() {
+        Source::Swww => run("swww", &["query".into()]).map_or_default(|out| parse_swww_outputs(&out)),
+        Source::Waypaper(ini) => std::fs::read_to_string(ini).map_or_default(|t| parse_waypaper_outputs(&t)),
+        Source::File(_) | Source::Command(_) => Shown { fallback: current(), named: Vec::new() },
+    }
+}
+
+/// Each line of `swww query` with an image, by output:
+/// "eDP-1: 1920x1080, scale: 1, currently displaying: image: /path"
+#[must_use]
+pub fn parse_swww_outputs(out: &str) -> Shown {
+    let mut shown = Shown::default();
+    for line in out.lines() {
+        let Some((head, path)) = line.split_once("image: ") else { continue };
+        let path = expand(path.trim());
+        let name = head.trim_start_matches(|c: char| c == ':' || c.is_whitespace()).split(':').next().unwrap_or("").trim();
+        shown.fallback.get_or_insert_with(|| path.clone());
+        if !name.is_empty() {
+            shown.named.push((name.to_owned(), path));
+        }
+    }
+    shown
+}
+
+/// The first image in `swww query`'s output
+#[must_use]
+pub fn parse_swww(out: &str) -> Option<PathBuf> {
+    parse_swww_outputs(out).fallback
+}
+
+/// waypaper's `monitors` and `wallpaper` lists, paired in order: one entry a
+/// line as waypaper writes them, or comma separated as it once did. `All`
+/// gives every monitor that wallpaper
+#[must_use]
+pub fn parse_waypaper_outputs(ini: &str) -> Shown {
+    let list = |key: &str| -> Vec<String> {
+        let mut values = Vec::new();
+        let mut inside = false;
+        for line in ini.lines() {
+            let continues = line.starts_with([' ', '\t']) && !line.trim().is_empty();
+            if continues && inside {
+                values.push(line.trim().to_owned());
+                continue;
+            }
+            inside = false;
+            if let Some((k, v)) = line.split_once('=')
+                && k.trim() == key
+            {
+                inside = true;
+                values.push(v.trim().to_owned());
+            }
+        }
+        values.iter().flat_map(|v| v.split(',')).map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned).collect()
+    };
+    let papers: Vec<PathBuf> = list("wallpaper").iter().map(|p| expand(p)).collect();
+    let mut shown = Shown { fallback: papers.first().cloned(), named: Vec::new() };
+    for (monitor, paper) in list("monitors").into_iter().zip(&papers) {
+        if monitor == "All" {
+            shown.fallback = Some(paper.clone());
+        } else {
+            shown.named.push((monitor, paper.clone()));
+        }
+    }
+    shown
+}
+
+/// waypaper's wallpaper; with several monitors listed, the first
 #[must_use]
 pub fn parse_waypaper(ini: &str) -> Option<PathBuf> {
-    ini.lines().find_map(|l| {
-        let (k, v) = l.split_once('=')?;
-        (k.trim() == "wallpaper").then(|| expand(v.trim().split(',').next().unwrap_or("").trim()))
-    })
+    parse_waypaper_outputs(ini).fallback
 }
 
 #[cfg(test)]
@@ -163,6 +240,27 @@ mod tests {
         let out = "eDP-1: 1920x1080, scale: 1, currently displaying: image: /w/a b.png\nDP-1: 2560x1440, scale: 1, currently displaying: color: 000000\n";
         assert_eq!(parse_swww(out), Some(PathBuf::from("/w/a b.png")));
         assert_eq!(parse_swww("DP-1: currently displaying: color: 000000"), None);
+    }
+
+    #[test]
+    fn swww_names_each_output_s_image() {
+        let out = "eDP-1: 1920x1080, scale: 1, currently displaying: image: /w/a.png\nDP-1: 2560x1440, scale: 1, currently displaying: image: /w/b.png\nHDMI-A-1: 1920x1080, scale: 1, currently displaying: color: 000000\n";
+        let shown = parse_swww_outputs(out);
+        assert_eq!(shown.on("eDP-1"), Some(Path::new("/w/a.png")));
+        assert_eq!(shown.on("DP-1"), Some(Path::new("/w/b.png")));
+        assert_eq!(shown.on("HDMI-A-1"), Some(Path::new("/w/a.png")), "a colour shows no image; the first stands in");
+    }
+
+    #[test]
+    fn waypaper_pairs_monitors_with_wallpapers() {
+        let lines = "[Settings]\nfolder = ~/Pictures\nmonitors = eDP-1\n\tHDMI-A-1\nwallpaper = /w/one.jpg\n\t/w/two.jpg\nbackend = swww\n";
+        let shown = parse_waypaper_outputs(lines);
+        assert_eq!(shown.on("eDP-1"), Some(Path::new("/w/one.jpg")));
+        assert_eq!(shown.on("HDMI-A-1"), Some(Path::new("/w/two.jpg")));
+        assert_eq!(shown.on("DP-3"), Some(Path::new("/w/one.jpg")), "an unlisted monitor: the first");
+        let all = parse_waypaper_outputs("[Settings]\nmonitors = All\nwallpaper = /w/every.jpg\n");
+        assert_eq!(all.on("anything"), Some(Path::new("/w/every.jpg")));
+        assert_eq!(all.named.len(), 0, "every monitor, none by name");
     }
 
     #[test]
