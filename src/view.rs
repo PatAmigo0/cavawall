@@ -52,6 +52,9 @@ pub struct View {
     pub unanswered: u32,
     /// A configure changed the scene; the plugin hears once the batch is in
     pub scene_owed: bool,
+    /// A configure changed the surface, so the occluder mask is made again
+    /// at the next draw, once for the whole batch
+    pub mask_owed: bool,
     /// The monitor is off, as the plugin or the compositor says
     pub dark: bool,
     /// The uniforms that follow the surface: its sizes, the curve's map and
@@ -106,6 +109,7 @@ impl View {
             force_full_damage: true,
             unanswered: 0,
             scene_owed: false,
+            mask_owed: false,
             dark: false,
             uniforms: Vec::new(),
             link: None,
@@ -152,6 +156,7 @@ impl View {
                 let fit = look.fit_for(self.curve_output);
                 let aspect = self.width as f32 / self.height.max(1) as f32;
                 curve::build_into(&mut self.curve_bars, &look.curve_paths, look.bar_count, aspect, fit);
+                self.curve_buffers = if self.curve_bars.is_empty() { Default::default() } else { curve_buffers(&self.curve_bars, look) };
                 let mut scratch = Vec::new();
                 curve::occluder_floor_into(&mut self.curve_horizon, &mut scratch, &look.occluders, look.common_mask, fit);
                 self.curve_box = self.curve_bbox(look.bars_at.mirror);
@@ -244,7 +249,7 @@ impl View {
         }
         // The compositor holds nothing at the new size
         self.force_full_damage = true;
-        self.curve_buffers = if self.is_curve(look) { curve_buffers(&self.curve_bars, look) } else { Default::default() };
+        self.mask_owed = true;
         self.damage_map = DamageMap::new(look.bar_count, look.bar_width, look.bar_stride, (self.width, self.height), look.damage_shape);
         // The longest full-volume bar: a change that moves it no whole pixel
         // moves no other bar one either

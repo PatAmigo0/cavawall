@@ -184,24 +184,19 @@ impl LayerShellHandler for AppState {
         if debug_enabled() {
             say!("configure {}x{} on {}, drawn at {}x{}", granted.0, granted.1, v.output, v.width, v.height);
         }
-        // Built only where GL takes it; a scene builds its own
-        let mask = if v.gl.as_ref().is_some_and(|g| g.mask_texture != 0) { v.mask(look) } else { None };
         if let (Some(gpu), Some(vgl)) = (gpu.as_mut(), v.gl.as_mut()) {
             // Resized, not rebuilt: the EGL surface already belongs to this
             // wl_surface, and the next swap allocates at the new size
             vgl.wl_egl.resize(v.width as i32, v.height as i32, 0, 0);
             gpu.make_current(v.id, vgl.egl_surface);
             gpu.bound = None;
-            // SAFETY: a context is current; the buffers and texture are this
-            // view's own
+            // SAFETY: a context is current; the buffers are this view's own.
+            // The mask follows at the next draw, once the batch is in
             unsafe {
                 for ((buffer, binding), data) in vgl.storage.iter().zip([1, 3, 4]).zip(&v.curve_buffers) {
                     if *buffer != 0 && !data.is_empty() {
                         look::upload_storage(*buffer, binding, data);
                     }
-                }
-                if let Some((bits, size)) = mask {
-                    view::upload_mask(vgl.mask_texture, &bits, size);
                 }
             }
         }

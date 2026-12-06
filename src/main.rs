@@ -1595,8 +1595,16 @@ impl AppState {
             v.redraw = true;
             return;
         }
+        // Made here rather than per configure: Hyprland sends them in pairs
+        let mask = if v.mask_owed && v.gl.as_ref().is_some_and(|g| g.mask_texture != 0) { v.mask(look) } else { None };
+        v.mask_owed = false;
         let (Some(gpu), Some(vgl), Some(lgl)) = (gpu.as_mut(), v.gl.as_mut(), look.gl.as_ref()) else { return };
         gpu.make_current(v.id, vgl.egl_surface);
+        if let Some((bits, size)) = &mask {
+            // SAFETY: a context is current on this view's surface, and the
+            // texture is this view's own, on the unit its draws read
+            unsafe { view::upload_mask(vgl.mask_texture, bits, *size) };
+        }
         if gpu.bound != Some(v.id) {
             // SAFETY: a context is current on this view's surface, and both
             // the look's objects and the view's are live
