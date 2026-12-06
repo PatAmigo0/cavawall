@@ -1,6 +1,6 @@
 //! Wayland protocol handlers for `AppState`.
 
-use super::*;
+use crate::*;
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use wayland_client::WEnum;
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};

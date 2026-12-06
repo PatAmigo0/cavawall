@@ -1,8 +1,10 @@
 //! Sound in, bars out: PipeWire capture, or raw PCM from a pipe in tests,
 //! through cava's analysis run in process
 
-use crate::capture::{self, Capture, Queue};
-use cavawall::app_config::Config;
+pub mod capture;
+
+use self::capture::{Capture, Queue};
+use cavawall::config::Config;
 use cavawall::cava::{Engine, Layout, Settings};
 use std::cell::RefCell;
 use std::io::Read;

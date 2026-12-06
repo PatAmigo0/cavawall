@@ -176,40 +176,34 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod audio;
+mod desktop;
 mod dormant;
 mod events;
-mod gpu;
-mod hypr;
-mod look;
-mod plugin;
-mod audio;
-mod capture;
 mod render;
-mod scene;
 mod startup;
-mod toplevel;
-mod view;
-mod wayland;
+use desktop::{hypr, plugin, toplevel, wayland};
+use render::{gpu, look, scene, view};
 
 use events::{Clock, Poll, Source};
 use render::{bar_band, circle_extent, curve_extent, damage_rects, moved_visibly, pixel_step, reveal_map, surface_map, BarPlacement, DamageMap, DamageShape};
 
-use cavawall::{app_config, control, curve, fatal, say};
-use app_config::WallpaperConfig;
+use cavawall::{config, control, curve, fatal, say};
+use config::WallpaperConfig;
 use cavawall::math::fma;
-use app_config::*;
+use config::*;
 use std::collections::HashSet;
 use cavawall::scheme;
 pub mod cli_help;
 use cli_help::dispatch;
 
-const VERTEX_SHADER_SRC: &str = include_str!("shaders/vertex_shader.glsl");
+const VERTEX_SHADER_SRC: &str = include_str!("render/shaders/vertex_shader.glsl");
 
-const FRAGMENT_SHADER_SRC: &str = include_str!("shaders/fragment_shader.glsl");
-const CIRCLE_VERTEX_SHADER_SRC: &str = include_str!("shaders/circle_vertex_shader.glsl");
-const CIRCLE_FRAGMENT_SHADER_SRC: &str = include_str!("shaders/circle_fragment_shader.glsl");
-const CURVE_VERTEX_SHADER_SRC: &str = include_str!("shaders/curve_vertex_shader.glsl");
-const CURVE_FRAGMENT_SHADER_SRC: &str = include_str!("shaders/curve_fragment_shader.glsl");
+const FRAGMENT_SHADER_SRC: &str = include_str!("render/shaders/fragment_shader.glsl");
+const CIRCLE_VERTEX_SHADER_SRC: &str = include_str!("render/shaders/circle_vertex_shader.glsl");
+const CIRCLE_FRAGMENT_SHADER_SRC: &str = include_str!("render/shaders/circle_fragment_shader.glsl");
+const CURVE_VERTEX_SHADER_SRC: &str = include_str!("render/shaders/curve_vertex_shader.glsl");
+const CURVE_FRAGMENT_SHADER_SRC: &str = include_str!("render/shaders/curve_fragment_shader.glsl");
 
 /// Bar width and stride in NDC, both fixed until a re-exec
 ///
@@ -1659,5 +1653,4 @@ fn key_of(path: &std::path::Path, hashed: &mut Vec<(PathBuf, Option<String>)>) -
 }
 
 #[cfg(test)]
-#[path = "main_tests.rs"]
 mod tests;

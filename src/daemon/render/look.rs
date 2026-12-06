@@ -2,7 +2,7 @@
 //! count, palettes and program, resolved once against one wallpaper. Every
 //! monitor showing that wallpaper draws the same look
 
-use super::*;
+use crate::*;
 use crate::scene::{Uniform, Value};
 
 /// A wallpaper's or a path's own palette with every stop that will not parse
@@ -13,7 +13,7 @@ fn usable_palette(palette: Option<&Palette>, what: &str) -> Option<Vec<ConfigCol
         .iter()
         .enumerate()
         .filter(|(i, c)| {
-            let ok = app_config::try_color_from_hex(c.hex(), 1.0).is_some();
+            let ok = config::try_color_from_hex(c.hex(), 1.0).is_some();
             if !ok {
                 say!("{what}: colour {} = {:?} is not a colour; dropped", i + 1, c.hex());
             }
@@ -30,13 +30,13 @@ pub struct Reveal {
     pub path: PathBuf,
     pub size: (u32, u32),
     /// Decoded at startup, taken by the first upload
-    pub pixels: Option<cavawall::qoi::Image>,
+    pub pixels: Option<cavawall::wallpaper::qoi::Image>,
 }
 
 impl Reveal {
     /// The pixels, from memory the first time and from the file after
-    pub fn take_pixels(&mut self) -> Option<cavawall::qoi::Image> {
-        self.pixels.take().or_else(|| cavawall::qoi::decode(&fs::read(&self.path).ok()?))
+    pub fn take_pixels(&mut self) -> Option<cavawall::wallpaper::qoi::Image> {
+        self.pixels.take().or_else(|| cavawall::wallpaper::qoi::decode(&fs::read(&self.path).ok()?))
     }
 }
 
@@ -206,7 +206,7 @@ impl Look {
                 .shapes
                 .iter()
                 .map(|(pts, shape)| curve::Occluder {
-                    points: pts.iter().filter(|p| app_config::usable_point(p)).map(point).collect(),
+                    points: pts.iter().filter(|p| config::usable_point(p)).map(point).collect(),
                     closed: *shape == OccluderShape::Closed,
                 })
                 .collect();
@@ -237,7 +237,7 @@ impl Look {
             }
         }
         let path_palettes = palettes.len() > 1;
-        let palette_slots = app_config::palette_slots(&palettes.iter().map(Vec::len).collect::<Vec<_>>());
+        let palette_slots = config::palette_slots(&palettes.iter().map(Vec::len).collect::<Vec<_>>());
         let circle = CircleGeom::from_config(circle_config);
         // Rounding and the reveal are compiled in only when used, so a config
         // without them runs the exact shaders it always did
@@ -249,7 +249,7 @@ impl Look {
             .as_ref()
             .filter(|_| reveal_mix > 0.0)
             .and_then(|p| fs::read(p).ok())
-            .and_then(|bytes| cavawall::qoi::decode(&bytes));
+            .and_then(|bytes| cavawall::wallpaper::qoi::decode(&bytes));
         if reveal_mix > 0.0 && reveal_image.is_none() {
             say!("reveal is set but wallpapers/<key>.reveal.qoi will not read; drawing the gradient");
         }
@@ -492,7 +492,7 @@ impl Look {
 
     /// The textures and buffers a scene of this look carries, beside its
     /// views' own: the gradient, and the reveal image read again
-    pub fn reveal_pixels(&mut self) -> Option<cavawall::qoi::Image> {
+    pub fn reveal_pixels(&mut self) -> Option<cavawall::wallpaper::qoi::Image> {
         self.reveal.as_mut().and_then(Reveal::take_pixels)
     }
 }

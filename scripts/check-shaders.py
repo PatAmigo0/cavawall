@@ -9,7 +9,7 @@
 # without touching this file
 import concurrent.futures, itertools, os, re, shutil, subprocess, sys, tempfile
 
-SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "shaders")
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "daemon", "render", "shaders")
 PAIRS = {
     "bars": ("vertex_shader", "fragment_shader"),
     "circle": ("circle_vertex_shader", "circle_fragment_shader"),

@@ -1,7 +1,7 @@
 //! One monitor's share: its layer surface, where the figure sits on it, and
 //! the state each frame there needs. A view draws its look
 
-use super::*;
+use crate::*;
 use crate::gpu::Gpu;
 use crate::look::Look;
 use crate::scene::{Format, Texture, Uniform, Value};
@@ -305,7 +305,7 @@ impl View {
 
     /// What the plugin needs to draw this view, given the mask and reveal
     /// pixels made for it
-    pub fn scene<'a>(&'a self, look: &'a Look, mask: Option<&'a (curve::Mask, (u32, u32))>, reveal: Option<&'a cavawall::qoi::Image>) -> Option<plugin::Scene<'a>> {
+    pub fn scene<'a>(&'a self, look: &'a Look, mask: Option<&'a (curve::Mask, (u32, u32))>, reveal: Option<&'a cavawall::wallpaper::qoi::Image>) -> Option<plugin::Scene<'a>> {
         let sources = look.es_sources.as_ref()?;
         let o = self.surface_origin;
         // Placed in logical pixels; the shaders count in the surface's own

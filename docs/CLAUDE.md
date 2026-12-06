@@ -103,7 +103,7 @@ do about it. `expect` stays only where the invariant is the program's own
 
 ## The loop
 
-**One epoll set and one `epoll_wait` per wakeup** (`src/events.rs`). There is
+**One epoll set and one `epoll_wait` per wakeup** (`src/daemon/events.rs`). There is
 no event-loop library and no timer descriptor, and nothing is re-armed on the
 way in or out. The sources are the audio (PipeWire's loop fd, or the test
 pipe), the inotify watch, the control socket, Hyprland's sockets, an eventfd
@@ -240,7 +240,7 @@ puts it.
 ## Looks and views
 
 **A look is one set of settings resolved against one wallpaper, a view one
-monitor** (`src/look.rs`, `src/view.rs`). Looks are made at startup and never
+monitor** (`src/daemon/render/look.rs`, `src/daemon/render/view.rs`). Looks are made at startup and never
 later: one, or with `outputs = "all"` and `output_settings = "wallpaper"` one
 per wallpaper any monitor shows (`wallpaper::shown()`). A monitor showing a
 wallpaper startup made no look for re-execs, as a wallpaper change with
@@ -250,7 +250,7 @@ surface, vertex array and height ring, curve buffers and mask, damage map,
 `prev_frame` and frame flags; `retarget()` makes the views match what
 `targets()` wants, and a moved or resized output rebuilds its view.
 
-**What the shaders read is described on the CPU first** (`src/scene.rs`):
+**What the shaders read is described on the CPU first** (`src/daemon/render/scene.rs`):
 `Look::uniforms` and `gradient`, `View::uniforms`, `curve_buffers` and
 `mask()`. GL uploads that and the plugin's setup carries it; nothing reads
 GL state back.
@@ -260,7 +260,7 @@ GL state back.
 **`hyprland/` draws the bars inside Hyprland's frame when it is loaded, and
 cavawall then loads no GPU driver**: no `Gpu` is made, each view connects
 once, and when the plugin leaves or refuses, the image re-execs with
-`CAVAWALL_PLUGIN_LEFT` and draws on its surfaces (`src/plugin.rs`,
+`CAVAWALL_PLUGIN_LEFT` and draws on its surfaces (`src/daemon/desktop/plugin.rs`,
 `hyprland/README.md`).
 Every shader must compile as GLSL ES 3.20 too: `plugin::es_source` swaps
 the version, wraps a vertex `main` to flip Y and maps `SURFACE_PX` (never

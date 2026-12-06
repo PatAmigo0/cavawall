@@ -94,7 +94,7 @@ pub fn init() {
         PANICKED.store(true, Ordering::Relaxed);
         say(&msg);
         exited(&msg);
-        crate::notify::send(crate::app_config::NotifyEvent::Crash, &format!("crashed: {what}. `cavawall log` has the details"));
+        crate::notify::send(crate::config::NotifyEvent::Crash, &format!("crashed: {what}. `cavawall log` has the details"));
         // Said already, so the next start does not say it again
         exited(&format!("{msg} {REPORTED}"));
     }));
@@ -155,7 +155,7 @@ pub fn previous_crash() -> Option<String> {
 pub fn fatal(msg: &str) -> ! {
     say(msg);
     exited(msg);
-    crate::notify::send(crate::app_config::NotifyEvent::Error, msg);
+    crate::notify::send(crate::config::NotifyEvent::Error, msg);
     std::process::exit(1);
 }
 

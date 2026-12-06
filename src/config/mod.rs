@@ -1340,7 +1340,7 @@ mod tests {
     /// sentence became a second [colors] table header
     #[test]
     fn the_shipped_config_parses() {
-        let text = include_str!("../config.toml");
+        let text = include_str!("../../config.toml");
         let cfg: Config = toml::from_str(text).expect("config.toml deserialises");
         assert!(!cfg.colors.is_empty(), "a palette is not optional");
         assert!(cfg.general.framerate > 0);

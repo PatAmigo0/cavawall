@@ -4,7 +4,7 @@
 //! reaped on a short-lived thread, so the loop never waits on one. Only rare
 //! events come here: a start, a stop, an error, a crash
 
-use crate::app_config::{NotifyConfig, NotifyEvent, NotifyVia};
+use crate::config::{NotifyConfig, NotifyEvent, NotifyVia};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;

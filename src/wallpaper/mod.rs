@@ -6,7 +6,10 @@
 //! writes nothing is read through `command`, with `cavawall refresh` from the
 //! script that changed it
 
-use crate::app_config::WallpaperSource;
+pub mod qoi;
+pub mod video;
+
+use crate::config::WallpaperSource;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;

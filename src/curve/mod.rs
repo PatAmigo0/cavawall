@@ -4,7 +4,7 @@
 //! vertex shader indexes by `gl_InstanceID`, so a curve costs what a straight
 //! row costs - one float per bar per frame, and no path maths in `draw()`
 
-use crate::app_config::{CurveConfig, PaletteSlot, PathConfig};
+use crate::config::{CurveConfig, PaletteSlot, PathConfig};
 use crate::math::{fma, lerp};
 
 /// One bar's place on the path, as uploaded
@@ -276,7 +276,7 @@ impl PathSpec {
                 .points
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| crate::app_config::usable_point(p))
+                .filter(|(_, p)| crate::config::usable_point(p))
                 .map(|(i, p)| Control {
                     x: p[0],
                     y: p[1],
@@ -775,14 +775,14 @@ pub fn describe(path: &std::path::Path) -> Option<(String, Option<(u32, u32)>)> 
     let mut file = std::fs::File::open(path).ok()?;
     let head = read_head(&mut file)?;
     let key = key_from(&mut file, fnv1a_from(FNV_START, &head))?;
-    Some((key, head_size(&head, file).or_else(|| crate::video::size(path))))
+    Some((key, head_size(&head, file).or_else(|| crate::wallpaper::video::size(path))))
 }
 
 /// A wallpaper's pixel size: an image's from its header, anything else's,
 /// a video above all, from ffprobe. None is taken as output-shaped
 #[must_use]
 pub fn wallpaper_size(path: &std::path::Path) -> Option<(u32, u32)> {
-    image_size(path).or_else(|| crate::video::size(path))
+    image_size(path).or_else(|| crate::wallpaper::video::size(path))
 }
 
 /// An image's pixel dimensions, read from the file's header
@@ -1656,7 +1656,7 @@ mod against_ffprobe {
                 continue;
             }
             checked += 1;
-            if super::image_size(&entry) != crate::video::size(&entry) {
+            if super::image_size(&entry) != crate::wallpaper::video::size(&entry) {
                 wrong.push(entry);
             }
         }

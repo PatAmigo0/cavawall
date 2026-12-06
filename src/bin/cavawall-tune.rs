@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
-use cavawall::app_config::{self, Config, WallpaperConfig};
+use cavawall::config::{self, Config, WallpaperConfig};
 use cavawall::control::{self, Request};
 use cavawall::{curve, scheme};
 
@@ -225,10 +225,10 @@ fn handle(stream: TcpStream, server: &RwLock<Site>) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
                     _ => Ok(()),
                 }
-            } else if cavawall::qoi::decode(&req.body).is_none() {
+            } else if cavawall::wallpaper::qoi::decode(&req.body).is_none() {
                 Err("not a readable QOI image".to_owned())
             } else {
-                app_config::replace_file(&path, &req.body).map_err(|e| e.to_string())
+                config::replace_file(&path, &req.body).map_err(|e| e.to_string())
             };
             let body = match result {
                 Ok(()) => serde_json::json!({ "ok": true }),
@@ -368,7 +368,7 @@ fn keep_reveal_source(wallpaper: &Path, bytes: &[u8]) -> Result<PathBuf, String>
         std::fs::remove_file(&old).map_err(|e| format!("{}: {e}", old.display()))?;
     }
     let path = dir.join(stem).with_extension(ext);
-    app_config::replace_file(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    config::replace_file(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     println!("cavawall-tune: x-ray picture {}", path.display());
     Ok(path)
 }
@@ -382,7 +382,7 @@ fn picture(path: &Path) -> Result<(&'static str, Vec<u8>), String> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
     match drawable(&head) {
         Some(mime) => std::fs::read(path).map(|bytes| (mime, bytes)).map_err(|e| format!("{}: {e}", path.display())),
-        None => cavawall::video::still(path).map(|png| ("image/png", png)),
+        None => cavawall::wallpaper::video::still(path).map(|png| ("image/png", png)),
     }
 }
 
@@ -418,11 +418,11 @@ fn reply(s: &mut TcpStream, status: &str, mime: &str, body: &[u8]) {
 }
 
 fn config_dir() -> PathBuf {
-    app_config::config_dir()
+    config::config_dir()
 }
 
 fn load_config() -> Option<Config> {
-    app_config::load_config(&config_dir().join("config.toml")).ok()
+    config::load_config(&config_dir().join("config.toml")).ok()
 }
 
 /// Everything the page shows besides the wallpaper's own file: what an unset
@@ -432,8 +432,8 @@ fn context(site: &Site) -> serde_json::Value {
     let config = load_config();
     let gradient = config.as_ref().map(|c| {
         let live = c.scheme.as_ref().and_then(|s| s.colors).unwrap_or(false);
-        let stops = app_config::ordered_stops(&c.colors);
-        let rgba = app_config::resolve_stops(&stops, if live { scheme::colours() } else { None }.as_ref());
+        let stops = config::ordered_stops(&c.colors);
+        let rgba = config::resolve_stops(&stops, if live { scheme::colours() } else { None }.as_ref());
         rgba.iter()
             .map(|c| {
                 let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -553,7 +553,7 @@ fn edit_global(body: &[u8]) -> Result<String, String> {
     }
     let new = doc.to_string();
     toml::from_str::<Config>(&new).map_err(|e| format!("the result would not load: {e}"))?;
-    app_config::replace_file(&real, new.as_bytes()).map_err(|e| format!("{}: {e}", real.display()))?;
+    config::replace_file(&real, new.as_bytes()).map_err(|e| format!("{}: {e}", real.display()))?;
     println!("cavawall-tune: wrote {}", real.display());
     if !edit.reload {
         return Ok("written".to_owned());

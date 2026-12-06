@@ -1,5 +1,10 @@
 //! Damage tracking: which pixels actually changed between frames.
 
+pub mod gpu;
+pub mod look;
+pub mod scene;
+pub mod view;
+
 use super::*;
 
 /// The affine map from OUTPUT NDC into a surface that covers only

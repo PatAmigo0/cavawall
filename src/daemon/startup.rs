@@ -3,7 +3,7 @@
 use super::*;
 
 fn default_config_path() -> PathBuf {
-    let dir = app_config::config_dir();
+    let dir = config::config_dir();
     let own = dir.join("config.toml");
     if own.exists() {
         return own;
@@ -125,11 +125,11 @@ fn bind_shell(conn: &Connection) -> (GlobalList, EventQueue<AppState>, Composito
 /// Give each curve still living in config.toml its own file.
 ///
 /// Writes only what is missing, so it is a no-op once done and safe to repeat.
-fn migrate_curves(dir: &std::path::Path, config: &app_config::Config) {
+fn migrate_curves(dir: &std::path::Path, config: &config::Config) {
     #[derive(serde::Serialize)]
     struct Migrated<'a> {
         mode: &'static str,
-        curve: &'a app_config::CurveConfig,
+        curve: &'a config::CurveConfig,
     }
     let Some(curves) = config.curves.as_ref() else { return };
     for (key, curve) in curves {
@@ -140,7 +140,7 @@ fn migrate_curves(dir: &std::path::Path, config: &app_config::Config) {
         let Ok(mut value) = toml::Value::try_from(Migrated { mode: "curve", curve }) else {
             continue;
         };
-        app_config::round_floats(&mut value);
+        config::round_floats(&mut value);
         let Ok(body) = toml::to_string(&value) else {
             continue;
         };
@@ -263,7 +263,7 @@ pub(crate) fn run() {
         .map(|(k, c)| (format!("colors.{k}"), c))
         .chain(std::iter::once(("general.background_color".to_owned(), &config.general.background_color)))
     {
-        if app_config::try_color_from_hex(colour.hex(), 1.0).is_none() {
+        if config::try_color_from_hex(colour.hex(), 1.0).is_none() {
             fatal!("{}: {key} = {:?} is not a colour; write it as \"#rrggbb\"", config_filename.display(), colour.hex());
         }
     }

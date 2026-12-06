@@ -2,7 +2,7 @@
 //!
 //! Usage: cargo run --example draws -- ~/.config/cavawall/wallpapers/<key>.toml [bars]
 
-use cavawall::app_config::{OccluderShape, WallpaperConfig};
+use cavawall::config::{OccluderShape, WallpaperConfig};
 use cavawall::curve;
 
 fn ctrl(pts: &[Vec<f32>]) -> Box<[curve::Control]> {

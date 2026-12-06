@@ -1,6 +1,6 @@
 //! Query and control a running cavawall over its control socket.
 
-use cavawall::app_config::{self, WallpaperConfig};
+use cavawall::config::{self, WallpaperConfig};
 use cavawall::compositor::{self, Compositor, HyprState, Step};
 use cavawall::control::{request, Request, Response};
 use cavawall::curve;
@@ -324,7 +324,7 @@ fn service(action: &ServiceAction, name: &str) -> Result<&'static str, String> {
 fn set_disabled(image: Option<&Path>, off: bool) -> Result<String, String> {
     let status = request(&Request::Status).ok().and_then(|r| r.data);
     let field = |k: &str| status.as_ref().and_then(|d| d.get(k)?.as_str().map(str::to_owned));
-    let config = field("config").map_or_else(|| app_config::config_dir().join("config.toml"), PathBuf::from);
+    let config = field("config").map_or_else(|| config::config_dir().join("config.toml"), PathBuf::from);
     let dir = config.parent().map_or_default(Path::to_path_buf);
     let running = field("curve_key");
     let (key, what) = if let Some(p) = image {
@@ -333,7 +333,7 @@ fn set_disabled(image: Option<&Path>, off: bool) -> Result<String, String> {
     } else if let Some(key) = running.clone() {
         (key, "this wallpaper".to_owned())
     } else {
-        let cfg = app_config::load_config(&config).ok();
+        let cfg = config::load_config(&config).ok();
         cavawall::wallpaper::configure(cfg.as_ref().and_then(|c| c.wallpaper.as_ref()));
         let wp = curve::current_wallpaper().ok_or("cannot tell which wallpaper is on screen; name an image")?;
         (curve::content_key(&wp).ok_or_else(|| format!("cannot read {}", wp.display()))?, "this wallpaper".to_owned())

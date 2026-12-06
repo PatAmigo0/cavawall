@@ -1,7 +1,7 @@
 //! The GL context cavawall draws its own surfaces with. Never made while the
 //! Hyprland plugin draws, so that path loads no GPU driver at all
 
-use super::*;
+use crate::*;
 
 /// One EGL context and the surface current on it
 pub struct Gpu {

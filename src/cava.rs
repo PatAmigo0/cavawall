@@ -904,11 +904,6 @@ impl Engine {
         })
     }
 
-    /// Bars in row `i`'s frames
-    pub fn bars(&self, i: usize) -> usize {
-        self.rows[i].frame.len()
-    }
-
     /// How many of `pending` frames the next frame takes. cava takes all of
     /// them, unless its frame rate outruns its input buffer and it meters
     /// them out
