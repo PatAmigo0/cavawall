@@ -22,13 +22,16 @@ pub enum Source {
     Plugin,
 }
 
-/// The sources one wait found ready
+/// The sources one wait found ready, a bit each
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Ready(u8);
+pub struct Ready(u32);
+
+// The last source's bit must fit; a source added after Plugin moves this
+const _: () = assert!((Source::Plugin as u32) < u32::BITS, "a Source past bit 31 does not fit in Ready");
 
 impl Ready {
     pub const fn has(self, source: Source) -> bool {
-        self.0 & 1 << source as u8 != 0
+        self.0 & 1 << source as u32 != 0
     }
 }
 
@@ -112,7 +115,7 @@ impl Poll {
         }
         Ok(self.ready[..n.unsigned_abs() as usize].iter().fold(Ready::default(), |r, e| {
             let source = e.u64;
-            Ready(r.0 | 1 << source)
+            Ready(r.0 | 1u32.checked_shl(u32::try_from(source).unwrap_or(u32::MAX)).unwrap_or(0))
         }))
     }
 }
