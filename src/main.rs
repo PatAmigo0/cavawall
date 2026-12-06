@@ -623,6 +623,8 @@ struct AppState {
     layer_shell: LayerShell,
     compositor: CompositorState,
     viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
+    /// Tells when a monitor turns off, which frame callbacks may not
+    power_manager: Option<wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1>,
     conn: Connection,
     /// None when neither the palette, the bar count, a wallpaper nor the
     /// plugin is followed
@@ -989,16 +991,29 @@ impl AppState {
     }
 
     /// View `i`'s monitor went dark or lit again. Nothing drawn there shows
-    /// while dark, and no frame callback says so, so capture waits here
+    /// while dark, so it draws nothing, and capture waits once every one is
     fn monitor_shows(&mut self, i: usize, on: bool) {
-        if self.views[i].dark != on {
+        let v = &mut self.views[i];
+        if v.dark != on {
             return;
         }
-        self.views[i].dark = !on;
+        v.dark = !on;
+        if on {
+            // What is on screen there is as old as the moment it went dark
+            v.force_full_damage = true;
+            v.redraw = true;
+        }
         if debug_enabled() {
-            say!("{} is {}", self.views[i].output, if on { "on" } else { "off" });
+            say!("{} is {}", v.output, if on { "on" } else { "off" });
         }
         self.sync_capture();
+    }
+
+    /// The compositor says view `id`'s monitor turned on or off
+    pub fn power_changed(&mut self, id: u32, on: bool) {
+        if let Some(i) = self.views.iter().position(|v| v.id == id) {
+            self.monitor_shows(i, on);
+        }
     }
 
     /// View `i`'s connection failed or closed
@@ -1129,7 +1144,7 @@ impl AppState {
         self.audio_paused
             || self.audio.asleep()
             || self.views.is_empty()
-            || (!self.idle && self.views.iter().any(|v| v.fresh && (!v.redraw || v.frame_pending)))
+            || (!self.idle && self.views.iter().any(|v| !v.dark && v.fresh && (!v.redraw || v.frame_pending)))
     }
 
     /// Draw each view whose two halves are in: its compositor wants a frame,
@@ -1140,7 +1155,7 @@ impl AppState {
         }
         for i in 0..self.views.len() {
             let v = &self.views[i];
-            if v.redraw && v.fresh && !v.frame_pending {
+            if v.redraw && v.fresh && !v.frame_pending && !v.dark {
                 self.draw(i);
             }
         }
@@ -1429,6 +1444,7 @@ impl AppState {
         }
         v.lay_out(&self.looks[look]);
         drop(input_region);
+        v.power = self.power_manager.as_ref().map(|m| m.get_output_power(output, qh, wayland::PowerData(id)));
         if let Some(gpu) = &mut self.gpu {
             // SAFETY: a context is current whenever there is a Gpu
             let vgl = unsafe { view::ViewGl::new(gpu, &v.surface, (v.width, v.height), &self.looks[look]) };
@@ -1479,6 +1495,9 @@ impl AppState {
         }
         if let Some(viewport) = v.viewport {
             viewport.destroy();
+        }
+        if let Some(power) = v.power {
+            power.destroy();
         }
         // Unmapped first, so the compositor repaints what it covered; the
         // role object goes before its wl_surface, which SCTK's drop does

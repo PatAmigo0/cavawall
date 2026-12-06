@@ -465,6 +465,8 @@ pub(crate) fn run() {
         layer_shell,
         compositor,
         viewporter: globals.bind(&qh, 1..=1, wayland::ViewData).ok(),
+        // The plugin says when its monitors go dark itself
+        power_manager: if through_plugin { None } else { globals.bind(&qh, 1..=1, wayland::PowerManagerData).ok() },
         conn: conn.clone(),
         watch,
         config_path: config_filename,

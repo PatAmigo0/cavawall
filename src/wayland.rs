@@ -2,7 +2,9 @@
 
 use super::*;
 use smithay_client_toolkit::dispatch2::Dispatch2;
+use wayland_client::WEnum;
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols_wlr::output_power_management::v1::client::{zwlr_output_power_manager_v1, zwlr_output_power_v1};
 
 /// User data of the viewporter and of each viewport. Neither sends events
 #[derive(Default)]
@@ -14,6 +16,29 @@ impl Dispatch2<wp_viewporter::WpViewporter, AppState> for ViewData {
 
 impl Dispatch2<wp_viewport::WpViewport, AppState> for ViewData {
     fn event(&self, _: &mut AppState, _: &wp_viewport::WpViewport, _: wp_viewport::Event, _: &Connection, _: &QueueHandle<AppState>) {}
+}
+
+/// User data of the output power manager, which sends no events
+#[derive(Default)]
+pub struct PowerManagerData;
+
+/// A view's output power object, by the view's id. Only listened to: a
+/// monitor going off hides nothing, but nothing drawn there shows
+pub struct PowerData(pub u32);
+
+impl Dispatch2<zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1, AppState> for PowerManagerData {
+    fn event(&self, _: &mut AppState, _: &zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1, _: zwlr_output_power_manager_v1::Event, _: &Connection, _: &QueueHandle<AppState>) {}
+}
+
+impl Dispatch2<zwlr_output_power_v1::ZwlrOutputPowerV1, AppState> for PowerData {
+    fn event(&self, state: &mut AppState, power: &zwlr_output_power_v1::ZwlrOutputPowerV1, event: zwlr_output_power_v1::Event, _: &Connection, _: &QueueHandle<AppState>) {
+        match event {
+            zwlr_output_power_v1::Event::Mode { mode } => state.power_changed(self.0, matches!(mode, WEnum::Value(zwlr_output_power_v1::Mode::On))),
+            // The output went or will not say: frame callbacks still tell
+            zwlr_output_power_v1::Event::Failed => power.destroy(),
+            _ => {}
+        }
+    }
 }
 
 impl OutputHandler for AppState {

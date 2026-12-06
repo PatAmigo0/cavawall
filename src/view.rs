@@ -52,12 +52,14 @@ pub struct View {
     pub unanswered: u32,
     /// A configure changed the scene; the plugin hears once the batch is in
     pub scene_owed: bool,
-    /// The plugin says this monitor is off
+    /// The monitor is off, as the plugin or the compositor says
     pub dark: bool,
     /// The uniforms that follow the surface: its sizes, the curve's map and
     /// the reveal crop
     pub uniforms: Vec<Uniform>,
     pub link: Option<plugin::Link>,
+    /// Its monitor's power state, listened to where the compositor tells
+    pub power: Option<wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_power_v1::ZwlrOutputPowerV1>,
     pub gl: Option<ViewGl>,
 }
 
@@ -107,6 +109,7 @@ impl View {
             dark: false,
             uniforms: Vec::new(),
             link: None,
+            power: None,
             gl: None,
         }
     }
