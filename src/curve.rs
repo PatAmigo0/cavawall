@@ -752,10 +752,13 @@ pub const HORIZON_BUCKETS: usize = 2048;
 /// Read a block at a time: a video wallpaper runs to tens of megabytes
 #[must_use]
 pub fn content_key(path: &std::path::Path) -> Option<String> {
+    key_from(&mut std::fs::File::open(path).ok()?, FNV_START)
+}
+
+/// FNV-1a carried on from `h` over the rest of the file, hex
+fn key_from(file: &mut std::fs::File, mut h: u64) -> Option<String> {
     use std::io::Read as _;
-    let mut file = std::fs::File::open(path).ok()?;
     let mut block = vec![0u8; 1 << 16];
-    let mut h = FNV_START;
     loop {
         match file.read(&mut block) {
             Ok(0) => return Some(format!("{h:016x}")),
@@ -766,10 +769,13 @@ pub fn content_key(path: &std::path::Path) -> Option<String> {
     }
 }
 
-/// A wallpaper's key and its pixel size
+/// A wallpaper's key and its `wallpaper_size`, from one open of the file
 #[must_use]
 pub fn describe(path: &std::path::Path) -> Option<(String, Option<(u32, u32)>)> {
-    Some((content_key(path)?, wallpaper_size(path)))
+    let mut file = std::fs::File::open(path).ok()?;
+    let head = read_head(&mut file)?;
+    let key = key_from(&mut file, fnv1a_from(FNV_START, &head))?;
+    Some((key, head_size(&head, file).or_else(|| crate::video::size(path))))
 }
 
 /// A wallpaper's pixel size: an image's from its header, anything else's,
@@ -789,15 +795,29 @@ pub fn wallpaper_size(path: &std::path::Path) -> Option<(u32, u32)> {
 /// further in is walked segment by segment, the metadata seeked past
 #[must_use]
 pub fn image_size(path: &std::path::Path) -> Option<(u32, u32)> {
-    use std::io::Read as _;
-    const HEAD: u64 = 64 << 10;
     let mut file = std::fs::File::open(path).ok()?;
-    let mut bytes = Vec::with_capacity(HEAD as usize);
-    (&mut file).take(HEAD).read_to_end(&mut bytes).ok()?;
-    if let Some(size) = size_of_image(&bytes) {
+    let head = read_head(&mut file)?;
+    head_size(&head, file)
+}
+
+/// How much of a file the size is looked for in
+const IMAGE_HEAD: usize = 64 << 10;
+
+/// The first `IMAGE_HEAD` bytes, or all of a shorter file
+fn read_head(file: &mut std::fs::File) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut head = Vec::with_capacity(IMAGE_HEAD);
+    file.by_ref().take(IMAGE_HEAD as u64).read_to_end(&mut head).ok()?;
+    Some(head)
+}
+
+/// The size in an image's head, or further into a JPEG whose metadata pushes
+/// its frame header past it
+fn head_size(head: &[u8], file: std::fs::File) -> Option<(u32, u32)> {
+    if let Some(size) = size_of_image(head) {
         return Some(size);
     }
-    if bytes.len() < HEAD as usize || !bytes.starts_with(&[0xff, 0xd8]) {
+    if head.len() < IMAGE_HEAD || !head.starts_with(&[0xff, 0xd8]) {
         return None;
     }
     jpeg_size(std::io::BufReader::new(file))
@@ -1101,6 +1121,17 @@ mod tests {
         let path = std::env::temp_dir().join(format!("cavawall-jpeg-{}", std::process::id()));
         std::fs::write(&path, &b).unwrap();
         assert_eq!(image_size(&path), Some((1920, 1080)));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// One open gives the same key and size as reading for each
+    #[test]
+    fn describe_reads_the_key_and_the_size_in_one_open() {
+        let exif = vec![0u8; 65_000];
+        let b = jpeg(&[(0xe1, &exif), (0xe2, &exif), (0xc0, SOF_1080P)], &[0u8; 64]);
+        let path = std::env::temp_dir().join(format!("cavawall-describe-{}", std::process::id()));
+        std::fs::write(&path, &b).unwrap();
+        assert_eq!(describe(&path), Some((content_key(&path).unwrap(), Some((1920, 1080)))));
         std::fs::remove_file(&path).unwrap();
     }
 
