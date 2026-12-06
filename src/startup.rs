@@ -179,6 +179,11 @@ fn config_arg(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Opti
 
 pub(crate) fn run() {
     dispatch();
+    // glibc raises its mmap threshold after each large free, after which big
+    // buffers come from the heap and stay resident once freed: a scene for
+    // the plugin and an occluder mask are megabytes, made now and then
+    // SAFETY: only changes allocator parameters, before any thread exists
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 << 10) };
     let config_filename = match config_arg(env::args_os().skip(1)) {
         Ok(path) => path.unwrap_or_else(default_config_path),
         Err(e) => {
