@@ -4,7 +4,7 @@
     use super::*;
 
     /// One raw sample to NDC, as the vertex shader does
-    const BAR_NDC_SCALE: f32 = 2.0 * BAR_UNIT;
+    const BAR_NDC_SCALE: f32 = 2.0 * render::BAR_UNIT;
 
     /// A circle closes, so it has as many gaps as bars - one more than a row
     /// of the same count. Getting that wrong leaves a visible seam at bar 0 or
@@ -42,13 +42,13 @@
             margin_y: None,
             position: None,
         };
-        let g = CircleGeom::from_config(Some(&wild));
+        let g = geometry::CircleGeom::from_config(Some(&wild));
         assert_eq!(g.diameter, 16, "diameter floored");
         assert_eq!(g.inner_radius, 0.95, "inner_radius leaves a span");
         assert_eq!(g.inner_alpha, 0.0);
         assert_eq!(g.outer_alpha, 1.0);
 
-        let d = CircleGeom::from_config(None);
+        let d = geometry::CircleGeom::from_config(None);
         assert_eq!(d.anchor, CircleAnchor::Center, "no section means centred");
         assert_eq!(d.margin, (0, 0));
         assert!(d.inner_radius > 0.0 && d.inner_radius < 1.0);
@@ -88,7 +88,7 @@
 
     #[test]
     fn circle_anchors_land_where_they_say() {
-        let geom = |a: CircleAnchor, mx, my| CircleGeom {
+        let geom = |a: CircleAnchor, mx, my| geometry::CircleGeom {
             diameter: 300,
             inner_radius: 0.35,
             inner_alpha: 1.0,
@@ -131,7 +131,7 @@
     /// The vertex shader's own placement, replicated: it is the only consumer
     /// of `bar_geometry`, and nothing else checks that the two agree
     fn bar_edges(bar_count: u32, gap: f32) -> Vec<(f32, f32)> {
-        let (width, stride) = bar_geometry(bar_count, gap);
+        let (width, stride) = geometry::bar_geometry(bar_count, gap);
         (0..bar_count)
             .map(|i| {
                 let left = stride * i as f32 - 1.0;
@@ -169,7 +169,7 @@
     /// are the same two triangles the index buffer used to spell out
     #[test]
     fn unit_quad_is_a_bottom_anchored_strip() {
-        let corners = UNIT_QUAD.as_chunks::<2>().0;
+        let corners = gpu::UNIT_QUAD.as_chunks::<2>().0;
         assert_eq!(
             corners,
             &[[0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0]],
@@ -193,9 +193,9 @@
     }
 
     fn rects_of(heights: &[f32], prev: &[f32], w: u32, h: u32) -> Vec<[i32; 4]> {
-        let (bw, stride) = bar_geometry(heights.len() as u32, 0.0);
+        let (bw, stride) = geometry::bar_geometry(heights.len() as u32, 0.0);
         let map = DamageMap::new(heights.len() as u32, bw, stride, (w, h), DamageShape::default());
-        let mut out = [0i32; DAMAGE_BUCKETS * 4];
+        let mut out = [0i32; render::DAMAGE_BUCKETS * 4];
         let n = damage_rects(&raw(heights), &raw(prev), &map, &mut out);
         out[..n].as_chunks::<4>().0.to_vec()
     }
@@ -239,13 +239,13 @@
     fn every_moved_bar_is_covered_and_the_rect_count_stays_capped() {
         let (w, h) = (1920u32, 703u32);
         let bars = 76usize;
-        let (bw, stride) = bar_geometry(bars as u32, 0.0);
+        let (bw, stride) = geometry::bar_geometry(bars as u32, 0.0);
         let prev = vec![-1.0f32; bars];
         // i % 7 == 0 leaves that bar exactly where it was, so the input mixes
         // moved and unmoved bars the way a real frame does
         let new: Vec<f32> = (0..bars).map(|i| -1.0 + (i % 7) as f32 * 0.2).collect();
         let rects = rects_of(&new, &prev, w, h);
-        assert!(!rects.is_empty() && rects.len() <= DAMAGE_BUCKETS, "{}", rects.len());
+        assert!(!rects.is_empty() && rects.len() <= render::DAMAGE_BUCKETS, "{}", rects.len());
 
         let mut moved = 0;
         for i in 0..bars {
@@ -274,14 +274,14 @@
     #[test]
     fn damage_is_resolution_independent() {
         let bars = 40usize;
-        let (bw, stride) = bar_geometry(bars as u32, 0.1);
+        let (bw, stride) = geometry::bar_geometry(bars as u32, 0.1);
         let prev = vec![-1.0f32; bars];
         let new: Vec<f32> = (0..bars).map(|i| -1.0 + (i % 5) as f32 * 0.3).collect();
 
         for (w, full_h, frac) in [(1920u32, 1080u32, 0.65f32), (2560, 1440, 0.5), (1366, 768, 1.0)] {
             let h = (full_h as f32 * frac).ceil() as u32;
             let map = DamageMap::new(bars as u32, bw, stride, (w, h), DamageShape::default());
-            let mut out = [0i32; DAMAGE_BUCKETS * 4];
+            let mut out = [0i32; render::DAMAGE_BUCKETS * 4];
             let n = damage_rects(&raw(&new), &raw(&prev), &map, &mut out);
             let rects: Vec<&[i32]> = out[..n].as_chunks::<4>().0.iter().map(|r| &r[..]).collect();
             assert!(!rects.is_empty(), "{w}x{h}: nothing damaged");
@@ -369,12 +369,12 @@
     #[test]
     fn a_monitor_at_1_2_has_1_2_pixels_per_logical_one() {
         let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
-        assert!(close(output_scale((1920, 1080), 1600, wl_output::Transform::Normal), 1.2));
-        assert!(close(output_scale((1920, 1080), 1920, wl_output::Transform::Normal), 1.0));
+        assert!(close(geometry::output_scale((1920, 1080), 1600, wl_output::Transform::Normal), 1.2));
+        assert!(close(geometry::output_scale((1920, 1080), 1920, wl_output::Transform::Normal), 1.0));
         // On its side the panel's height runs across the desktop
-        assert!(close(output_scale((1920, 1080), 900, wl_output::Transform::_90), 1.2));
-        assert!(close(output_scale((1920, 1080), 900, wl_output::Transform::Flipped270), 1.2));
-        assert!(close(output_scale((1920, 1080), 0, wl_output::Transform::Normal), 1.0), "no logical width, no scale");
+        assert!(close(geometry::output_scale((1920, 1080), 900, wl_output::Transform::_90), 1.2));
+        assert!(close(geometry::output_scale((1920, 1080), 900, wl_output::Transform::Flipped270), 1.2));
+        assert!(close(geometry::output_scale((1920, 1080), 0, wl_output::Transform::Normal), 1.0), "no logical width, no scale");
     }
 
     /// The plugin's region and a configure's kept size go to logical and back
@@ -382,11 +382,11 @@
     fn logical_sizes_survive_the_trip_through_surface_pixels() {
         for scale in [1.0, 1.15, 1.2, 1.25, 4.0 / 3.0, 1.5, 1.6, 1.75, 2.0, 2.4, 3.0] {
             for v in 0..4000 {
-                assert_eq!(to_logical(to_px(v, scale), scale), v, "{v} at {scale}");
+                assert_eq!(geometry::to_logical(geometry::to_px(v, scale), scale), v, "{v} at {scale}");
             }
         }
-        assert_eq!(to_px(1600, 1.2), 1920);
-        assert_eq!(to_px(975, 1.2), 1170);
+        assert_eq!(geometry::to_px(1600, 1.2), 1920);
+        assert_eq!(geometry::to_px(975, 1.2), 1170);
     }
 
     /// No placement set is the row cavawall always drew: full width, standing
@@ -434,7 +434,7 @@
     /// A circle placed by hand is centred on its point, and still kept whole
     #[test]
     fn a_positioned_circle_is_centred_on_its_point() {
-        let mut g = CircleGeom::from_config(None);
+        let mut g = geometry::CircleGeom::from_config(None);
         g.position = Some((0.25, 0.5));
         assert_eq!(g.margins_for(200, 1920, 1080), (440, 380));
         g.position = Some((1.0, 0.0));
@@ -455,9 +455,9 @@
     #[test]
     fn a_mirrored_row_damages_both_tip_bands() {
         let (w, h) = (1000u32, 100u32);
-        let (bw, stride) = bar_geometry(4, 0.0);
+        let (bw, stride) = geometry::bar_geometry(4, 0.0);
         let map = DamageMap::new(4, bw, stride, (w, h), DamageShape { mirror: true, ..Default::default() });
-        let mut out = [0; DAMAGE_BUCKETS * 4];
+        let mut out = [0; render::DAMAGE_BUCKETS * 4];
         // Half to full height, in raw units: tips at 25 and 50 px from the line
         let n = damage_rects(&units(&[32768, 0, 0, 0]), &units(&[65535, 0, 0, 0]), &map, &mut out);
         assert_eq!(n, 8, "two bands, one each side");
@@ -475,11 +475,11 @@
     #[test]
     fn caps_and_pulse_widen_the_band_down() {
         let (w, h) = (1000u32, 1000u32);
-        let (bw, stride) = bar_geometry(4, 0.0);
+        let (bw, stride) = geometry::bar_geometry(4, 0.0);
         let (new, old) = (units(&[40000, 0, 0, 0]), units(&[30000, 0, 0, 0]));
         let low = |shape| {
             let map = DamageMap::new(4, bw, stride, (w, h), shape);
-            let mut out = [0; DAMAGE_BUCKETS * 4];
+            let mut out = [0; render::DAMAGE_BUCKETS * 4];
             assert_eq!(damage_rects(&new, &old, &map, &mut out), 4);
             out[1]
         };
@@ -492,18 +492,18 @@
     }
 
     /// The budget holds in both layouts: every bar moving sends no more than
-    /// DAMAGE_BUCKETS rects, mirrored or not
+    /// render::DAMAGE_BUCKETS rects, mirrored or not
     #[test]
     fn every_bar_moving_stays_within_the_budget() {
         let bars = 200u32;
-        let (bw, stride) = bar_geometry(bars, 0.1);
+        let (bw, stride) = geometry::bar_geometry(bars, 0.1);
         let new = units(&vec![50000; bars as usize]);
         let old = units(&(0..bars).map(|i| 1000 + (i as u16 % 7) * 3000).collect::<Vec<_>>());
         for mirror in [false, true] {
             let map = DamageMap::new(bars, bw, stride, (1920, 703), DamageShape { mirror, ..Default::default() });
-            let mut out = [0; DAMAGE_BUCKETS * 4];
+            let mut out = [0; render::DAMAGE_BUCKETS * 4];
             let n = damage_rects(&new, &old, &map, &mut out);
-            assert!((1..=DAMAGE_BUCKETS).contains(&(n / 4)), "mirror={mirror}: {} rects", n / 4);
+            assert!((1..=render::DAMAGE_BUCKETS).contains(&(n / 4)), "mirror={mirror}: {} rects", n / 4);
         }
     }
 
@@ -511,9 +511,9 @@
     #[test]
     fn a_hanging_row_damages_from_the_top() {
         let (w, h) = (1000u32, 100u32);
-        let (bw, stride) = bar_geometry(4, 0.0);
+        let (bw, stride) = geometry::bar_geometry(4, 0.0);
         let map = DamageMap::new(4, bw, stride, (w, h), DamageShape { down: true, ..Default::default() });
-        let mut out = [0; DAMAGE_BUCKETS * 4];
+        let mut out = [0; render::DAMAGE_BUCKETS * 4];
         // NDC heights: -1 is silence, 0 is half the band
         let n = damage_rects(&raw(&[0.0, -1.0, -1.0, -1.0]), &raw(&[-1.0; 4]), &map, &mut out);
         assert_eq!(n, 4, "one bar moved, one rect");
@@ -552,8 +552,8 @@
     #[test]
     fn pixel_step_is_one_pixel_rounded_down() {
         let step = pixel_step(703);
-        assert!(f32::from(step) * 703.0 * BAR_UNIT <= 1.0, "a whole step must not exceed a pixel");
-        assert!(f32::from(step + 1) * 703.0 * BAR_UNIT > 1.0, "and the next unit up must");
+        assert!(f32::from(step) * 703.0 * render::BAR_UNIT <= 1.0, "a whole step must not exceed a pixel");
+        assert!(f32::from(step + 1) * 703.0 * render::BAR_UNIT > 1.0, "and the next unit up must");
         // Taller than cava has units: every unit is already a pixel
         assert_eq!(pixel_step(100_000), 1);
         // No surface yet must not divide by zero or skip every change

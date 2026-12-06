@@ -62,7 +62,7 @@ pub struct Look {
     pub bar_stride: f32,
     pub bars_at: BarPlacement,
     pub damage_shape: DamageShape,
-    pub circle: CircleGeom,
+    pub circle: geometry::CircleGeom,
     pub curve_paths: Box<[curve::PathSpec]>,
     /// Occluders as authored, in image coordinates; index i is mask bit 1 << i
     pub occluders: Box<[curve::Occluder]>,
@@ -238,7 +238,7 @@ impl Look {
         }
         let path_palettes = palettes.len() > 1;
         let palette_slots = config::palette_slots(&palettes.iter().map(Vec::len).collect::<Vec<_>>());
-        let circle = CircleGeom::from_config(circle_config);
+        let circle = geometry::CircleGeom::from_config(circle_config);
         // Rounding and the reveal are compiled in only when used, so a config
         // without them runs the exact shaders it always did
         let radius = bars_config.radius.unwrap_or(0.0).clamp(0.0, 0.5);
@@ -295,7 +295,7 @@ impl Look {
         if path_palettes && debug_enabled() {
             say!("{} paths draw in palettes of their own", palettes.len() - 1);
         }
-        let (bar_width, bar_stride) = bar_geometry(bar_count, bars_config.gap);
+        let (bar_width, bar_stride) = geometry::bar_geometry(bar_count, bars_config.gap);
         let bars_at = BarPlacement::from_config(&bars_config);
         let damage_shape = DamageShape { down: bars_at.down, mirror, radius: if round { radius } else { 0.0 }, whole_bar: pulse };
 
@@ -384,7 +384,7 @@ impl Look {
 
     /// The program's sources rewritten for the plugin's GLES context
     pub fn plugin_sources(&mut self) {
-        let (vertex, fragment) = shader_sources(self.mode);
+        let (vertex, fragment) = program::sources(self.mode);
         self.es_sources = Some((plugin::es_source(vertex, &self.defines, true), plugin::es_source(fragment, &self.defines, false)));
     }
 
@@ -417,7 +417,7 @@ impl Look {
     /// # Safety
     /// A GL context is current
     pub unsafe fn build_gl(&mut self) {
-        let program = build_program(self.mode, &self.defines);
+        let program = program::build(self.mode, &self.defines);
         let (mut gradient_ssbo, mut reveal_texture) = (0, 0);
         // SAFETY: the caller guarantees the context; every name used here is
         // made here

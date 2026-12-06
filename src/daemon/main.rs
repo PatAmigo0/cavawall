@@ -39,71 +39,6 @@ const SILENCE_THRESHOLD: f32 = 0.005;
 /// unpacking to f32 first
 const SILENCE_RAW: u16 = (SILENCE_THRESHOLD * 65530.0) as u16;
 
-/// One raw cava sample as a fraction of full height. The vertex fetch
-/// normalises a u16 by 65535, so damage has to use the same divisor
-const BAR_UNIT: f32 = 1.0 / 65535.0;
-
-/// Most damage rectangles sent per frame
-///
-/// Bars are bucketed into columns, one rect per moved bucket rather than one
-/// per bar: this many buckets in a row, half as many mirrored, where each
-/// bucket sends a band on both sides of the line. Rect COUNT costs a
-/// compositor as well as area: measured with an SHM probe, 76 rects covering
-/// a quarter of a band cost more than one rect of the same area
-const DAMAGE_BUCKETS: usize = 16;
-/// Masks a bucket index into range. Cheaper than the bounds check it replaces,
-/// and unlike the check it cannot branch or panic inside the per-frame loop
-const DAMAGE_MASK: usize = DAMAGE_BUCKETS - 1;
-const _: () = assert!(DAMAGE_BUCKETS.is_power_of_two(), "DAMAGE_MASK needs a power of two");
-
-/// `eglSwapBuffersWithDamageKHR`, resolved once
-///
-/// Plain `eglSwapBuffers` declares the WHOLE surface damaged. Declaring what
-/// moved is what the protocol asks of a client
-///
-/// Measured on a dmabuf surface, same binary A/B'd with CAVAWALL_NO_DAMAGE:
-/// neutral, not a win. A dmabuf already IS a texture, so there is no upload to
-/// shrink; an SHM client uploads each damaged region and its cost does track
-/// damaged area. Check the protocol before trusting any damage measurement:
-///     WAYLAND_DEBUG=1 <client> 2>&1 | grep -oE 'wl_shm|zwp_linux_dmabuf_v1'
-///
-/// Worth keeping: free on both sides here, and the difference between workable
-/// and hopeless wherever the surface does go through SHM or over a wire - a
-/// VM, software rendering, waypipe
-///
-/// No GPU work either way. Every bar is still drawn; this changes only what
-/// the compositor is told to re-read
-type SwapDamageFn = unsafe extern "system" fn(
-    egl::EGLDisplay,
-    egl::EGLSurface,
-    *const egl::Int,
-    egl::Int,
-) -> egl::Boolean;
-
-/// The extension, or None when the driver lacks it and plain swaps are used
-///
-/// CAVAWALL_NO_DAMAGE=1 forces full-surface swaps, so both paths can be
-/// compared from one binary
-fn load_swap_with_damage(display: egl::Display) -> Option<SwapDamageFn> {
-    if env::var_os("CAVAWALL_NO_DAMAGE").is_some_and(|v| v != "0") {
-        return None;
-    }
-    let exts = egl.query_string(Some(display), egl::EXTENSIONS).ok()?;
-    let exts = exts.to_str().ok()?;
-    // KHR and EXT differ only in name; either is fine
-    let name = if exts.contains("EGL_KHR_swap_buffers_with_damage") {
-        "eglSwapBuffersWithDamageKHR"
-    } else if exts.contains("EGL_EXT_swap_buffers_with_damage") {
-        "eglSwapBuffersWithDamageEXT"
-    } else {
-        return None;
-    };
-    let f = egl.get_proc_address(name)?;
-    // SAFETY: eglGetProcAddress returned a pointer for this exact name, whose
-    // signature is fixed by the extension spec
-    Some(unsafe { std::mem::transmute::<extern "system" fn(), SwapDamageFn>(f) })
-}
-
 /// How long frames go unanswered by the compositor before capture pauses
 const STALL: Duration = Duration::from_secs(2);
 
@@ -132,18 +67,6 @@ fn is_silent(frame: &[u16]) -> bool {
 fn cava_bar_counts(bars: u32, stereo: bool) -> (u32, u32) {
     let drawn = bars.clamp(1, if stereo { 1024 } else { 512 });
     (drawn, drawn + u32::from(stereo && drawn % 2 == 1))
-}
-
-/// Connector-name prefixes that mean "the machine's own panel". Everything
-/// else - HDMI, DP, DVI, a dock - counts as external and is preferred
-///
-/// A policy, not a per-machine list: nothing to keep in sync, and it survives
-/// the panel's connector being renamed. eDP-1 and eDP-2 have been observed to
-/// swap across reboots with no hardware change
-const BUILTIN_CONNECTOR_PREFIXES: [&str; 3] = ["eDP", "LVDS", "DSI"];
-
-fn is_builtin_connector(name: &str) -> bool {
-    BUILTIN_CONNECTOR_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 /// CAVAWALL_DEBUG, resolved once. Some of the call sites below sit in the
@@ -180,10 +103,13 @@ mod audio;
 mod desktop;
 mod dormant;
 mod events;
+mod outputs;
+mod process;
 mod render;
+mod serve;
 mod startup;
 use desktop::{hypr, plugin, toplevel, wayland};
-use render::{gpu, look, scene, view};
+use render::{geometry, gpu, look, program, scene, view};
 
 use events::{Clock, Poll, Source};
 use render::{bar_band, circle_extent, curve_extent, damage_rects, moved_visibly, pixel_step, reveal_map, surface_map, BarPlacement, DamageMap, DamageShape};
@@ -196,234 +122,6 @@ use std::collections::HashSet;
 use cavawall::scheme;
 pub mod cli_help;
 use cli_help::dispatch;
-
-const VERTEX_SHADER_SRC: &str = include_str!("render/shaders/vertex_shader.glsl");
-
-const FRAGMENT_SHADER_SRC: &str = include_str!("render/shaders/fragment_shader.glsl");
-const CIRCLE_VERTEX_SHADER_SRC: &str = include_str!("render/shaders/circle_vertex_shader.glsl");
-const CIRCLE_FRAGMENT_SHADER_SRC: &str = include_str!("render/shaders/circle_fragment_shader.glsl");
-const CURVE_VERTEX_SHADER_SRC: &str = include_str!("render/shaders/curve_vertex_shader.glsl");
-const CURVE_FRAGMENT_SHADER_SRC: &str = include_str!("render/shaders/curve_fragment_shader.glsl");
-
-/// Bar width and stride in NDC, both fixed until a re-exec
-///
-/// Handed to the vertex shader as uniforms, so a bar's geometry
-/// be one instance of a unit quad rather than four vertices in a buffer
-fn bar_geometry(bar_count: u32, gap: f32) -> (f32, f32) {
-    let bars = bar_count as f32;
-    // NDC is 2.0 wide, shared by `bars` bars and `bars - 1` gaps of `gap` bars
-    let bar_width = 2.0 / fma(bars - 1.0, gap, bars);
-    // Left edge to the next left edge
-    (bar_width, bar_width * (1.0 + gap))
-}
-
-/// Pixels per logical pixel across an output: its current mode's width, the
-/// panel's way round, over its logical width
-fn output_scale(mode: (i32, i32), logical_width: i32, transform: wl_output::Transform) -> f64 {
-    use wl_output::Transform as T;
-    if logical_width <= 0 {
-        return 1.0;
-    }
-    let pixels = if matches!(transform, T::_90 | T::_270 | T::Flipped90 | T::Flipped270) { mode.1 } else { mode.0 };
-    f64::from(pixels) / f64::from(logical_width)
-}
-
-/// `v` logical pixels in a surface's own, `scale` of them to each
-fn to_px(v: u32, scale: f64) -> u32 {
-    (f64::from(v) * scale).round() as u32
-}
-
-/// `v` of a surface's own pixels in logical ones. Undoes `to_px` exactly at a
-/// scale of 1 or more, which the plugin's region and a configure rely on
-fn to_logical(v: u32, scale: f64) -> u32 {
-    (f64::from(v) / scale).round() as u32
-}
-
-/// `[circle]` with every default filled in, so the GL setup and the placement
-/// path both read plain values rather than `Option`s
-#[derive(Clone, Copy)]
-struct CircleGeom {
-    /// Surface edge in logical pixels, before it is clamped to the output
-    diameter: u32,
-    /// Fraction of the radius the bars start at. The hole in the middle
-    inner_radius: f32,
-    inner_alpha: f32,
-    outer_alpha: f32,
-    anchor: CircleAnchor,
-    /// Distance from the anchored edges, logical pixels
-    margin: (u32, u32),
-    /// Centre as fractions of the output; overrides anchor and margin
-    position: Option<(f32, f32)>,
-}
-
-impl CircleGeom {
-    /// Top and left margins that put a `d`-wide circle where `anchor` says, on
-    /// an output `w` x `h`. Both are what `set_margin` wants alongside an
-    /// `Anchor::TOP | Anchor::LEFT` surface
-    ///
-    /// Centring is computed here rather than left to the compositor, so every
-    /// anchor takes the same path
-    fn margins_for(&self, d: u32, w: u32, h: u32) -> (i32, i32) {
-        let (mx, my) = (self.margin.0 as i32, self.margin.1 as i32);
-        let (free_w, free_h) = (w.saturating_sub(d) as i32, h.saturating_sub(d) as i32);
-        if let Some((x, y)) = self.position {
-            let half = d as f32 * 0.5;
-            let left = fma(x, w as f32, -half).round() as i32;
-            let top = fma(y, h as f32, -half).round() as i32;
-            return (top.clamp(0, free_h), left.clamp(0, free_w));
-        }
-        let centre_x = free_w / 2;
-        let centre_y = free_h / 2;
-        let (left, top) = match self.anchor {
-            CircleAnchor::Center => (centre_x, centre_y),
-            CircleAnchor::Top => (centre_x, my),
-            CircleAnchor::Bottom => (centre_x, free_h - my),
-            CircleAnchor::Left => (mx, centre_y),
-            CircleAnchor::Right => (free_w - mx, centre_y),
-            CircleAnchor::TopLeft => (mx, my),
-            CircleAnchor::TopRight => (free_w - mx, my),
-            CircleAnchor::BottomLeft => (mx, free_h - my),
-            CircleAnchor::BottomRight => (free_w - mx, free_h - my),
-        };
-        // A margin larger than the free space would push the surface off the
-        // output, where the compositor clips it and the circle silently
-        // half-disappears
-        (top.clamp(0, free_h), left.clamp(0, free_w))
-    }
-}
-
-impl CircleGeom {
-    fn from_config(c: Option<&CircleConfig>) -> Self {
-        // Clamped here rather than trusted: inner_radius at 1.0 leaves no span
-        // for a bar to grow into, and a negative one puts the base outside the
-        // surface where it is silently clipped
-        Self {
-            diameter: c.and_then(|c| c.diameter).unwrap_or(520).max(16),
-            inner_radius: c.and_then(|c| c.inner_radius).unwrap_or(0.35).clamp(0.0, 0.95),
-            inner_alpha: c.and_then(|c| c.inner_alpha).unwrap_or(1.0).clamp(0.0, 1.0),
-            outer_alpha: c.and_then(|c| c.outer_alpha).unwrap_or(1.0).clamp(0.0, 1.0),
-            anchor: c.and_then(|c| c.anchor).unwrap_or_default(),
-            margin: (
-                c.and_then(|c| c.margin_x).unwrap_or(0),
-                c.and_then(|c| c.margin_y).unwrap_or(0),
-            ),
-            position: c
-                .and_then(|c| c.position)
-                .map(|[x, y]| (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))),
-        }
-    }
-}
-
-/// One unit quad in triangle-strip order: top-left, top-right, bottom-left,
-/// bottom-right. Each instance is its own strip, so bars cannot run into one
-/// another and there is nothing to index
-const UNIT_QUAD: [f32; 8] = [0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0];
-
-/// Compile and link the one program this renderer has
-///
-/// # Panics
-///
-/// On a compile or link failure, with the driver's log. COMPILE_STATUS is
-/// checked per stage: a link log does not name the offending line
-/// The bar program's two stages for a mode
-const fn shader_sources(mode: Mode) -> (&'static str, &'static str) {
-    match mode {
-        Mode::Bars => (VERTEX_SHADER_SRC, FRAGMENT_SHADER_SRC),
-        Mode::Circle => (CIRCLE_VERTEX_SHADER_SRC, CIRCLE_FRAGMENT_SHADER_SRC),
-        // Curve's fragment stage is the circle's plus the occluder test
-        Mode::Curve => (CURVE_VERTEX_SHADER_SRC, CURVE_FRAGMENT_SHADER_SRC),
-    }
-}
-
-fn build_program(mode: Mode, defines: &str) -> u32 {
-    // Two programs, one picked at startup. Mode cannot change without a
-    // re-exec, so nothing ever calls UseProgram again and the "GL state is set
-    // once" invariant holds for both
-    let (vert_src, frag_src) = shader_sources(mode);
-    link_program(&with_defines(vert_src, defines), &with_defines(frag_src, defines))
-}
-
-/// `src` with `defines` after its `#version` line, which must stay first.
-/// Features that are off are then absent from the shader, not skipped in it
-fn with_defines(src: &str, defines: &str) -> String {
-    let (version, rest) = src.split_once('\n').unwrap_or((src, ""));
-    format!("{version}\n{defines}{rest}")
-}
-
-/// Compile and link one pair of stages.
-fn link_program(vert_src: &str, frag_src: &str) -> u32 {
-    let vert = compile_shader(gl::VERTEX_SHADER, vert_src, "vertex");
-    let frag = compile_shader(gl::FRAGMENT_SHADER, frag_src, "fragment");
-    // SAFETY: main() has a current EGL context and loaded GL symbols by here
-    unsafe {
-        let program = gl::CreateProgram();
-        gl::AttachShader(program, vert);
-        gl::AttachShader(program, frag);
-        gl::LinkProgram(program);
-        let mut status: gl::types::GLint = 0;
-        gl::GetProgramiv(program, gl::LINK_STATUS, &raw mut status);
-        if status != gl::TRUE as gl::types::GLint {
-            fatal!("the GPU driver would not link the shaders; please report this with the log:\n{}", program_log(program));
-        }
-        // The linked program holds everything it needs; left attached, as they
-        // were, both stages stay alive for the life of the process
-        gl::DetachShader(program, vert);
-        gl::DetachShader(program, frag);
-        gl::DeleteShader(vert);
-        gl::DeleteShader(frag);
-        program
-    }
-}
-
-/// Compile one stage straight from a `&str`: glShaderSource takes an explicit
-/// length, so the `CString` only added a NUL the driver was told to ignore
-fn compile_shader(kind: gl::types::GLenum, src: &str, what: &str) -> u32 {
-    // SAFETY: as build_program; `src` outlives the ShaderSource call
-    unsafe {
-        let shader = gl::CreateShader(kind);
-        gl::ShaderSource(
-            shader,
-            1,
-            &src.as_ptr().cast::<gl::types::GLchar>(),
-            &(src.len() as gl::types::GLint),
-        );
-        gl::CompileShader(shader);
-        let mut status: gl::types::GLint = 0;
-        gl::GetShaderiv(shader, gl::COMPILE_STATUS, &raw mut status);
-        if status != gl::TRUE as gl::types::GLint {
-            let mut len: gl::types::GLint = 0;
-            gl::GetShaderiv(shader, gl::INFO_LOG_LENGTH, &raw mut len);
-            fatal!(
-                "the GPU driver would not compile the {what} shader; please report this with the log:\n{}",
-                read_log(len, |n, written, buf| gl::GetShaderInfoLog(shader, n, written, buf))
-            );
-        }
-        shader
-    }
-}
-
-fn program_log(program: u32) -> String {
-    // SAFETY: live program name, current context
-    unsafe {
-        let mut len: gl::types::GLint = 0;
-        gl::GetProgramiv(program, gl::INFO_LOG_LENGTH, &raw mut len);
-        read_log(len, |n, written, buf| gl::GetProgramInfoLog(program, n, written, buf))
-    }
-}
-
-/// Drain an info log. Lossy and truncated to what was actually written: this
-/// only runs on the way to a panic, so a short write must not turn a compile
-/// error into an unrelated UTF-8 one
-unsafe fn read_log(
-    len: gl::types::GLint,
-    get: impl Fn(GLsizei, *mut GLsizei, *mut gl::types::GLchar),
-) -> String {
-    let mut buf = vec![0u8; len.max(0) as usize];
-    let mut written: GLsizei = 0;
-    get(len, &raw mut written, buf.as_mut_ptr().cast());
-    buf.truncate(written.max(0) as usize);
-    String::from_utf8_lossy(&buf).into_owned()
-}
 
 /// Log a resolved palette as hex, which is how it is written in the config and
 /// in the scheme - printing the f32 quads it becomes would be unreadable
@@ -448,110 +146,6 @@ fn debug_palette(what: &str, rgba: &[[f32; 4]]) {
 
 fn main() {
     startup::run();
-}
-
-/// What a re-exec does with the CAVAWALL_OUTPUT pin
-#[derive(Clone, Copy)]
-enum Pin<'a> {
-    Keep,
-    Set(&'a str),
-    Clear,
-}
-
-/// Kill and reap cava before replacing our image, because exec keeps the PID
-/// and therefore keeps the children: the outgoing cava stays OUR child, the
-/// incoming image has no handle on it and never waits for it, and nothing else
-/// will ever collect it. Measured: eight bar-count changes left seven
-/// <defunct> cava
-///
-/// SIGKILL rather than SIGTERM: cava owns no surface, no files and no cleanup
-/// worth waiting on, and it has to be gone before the exec
-/// Reap whatever children have exited: exec keeps them ours, so a zombie
-/// would outlive the image that started it
-fn reap_children() {
-    // SAFETY: waitpid with a null status pointer only reaps
-    while unsafe { libc::waitpid(-1, ptr::null_mut(), libc::WNOHANG) } > 0 {}
-}
-
-/// Become this program again: same pid, same argv, the environment carried
-/// over with the pin applied and `set` added. Returns only if the exec failed
-///
-/// The new environment goes to execve rather than through set_var: GL driver
-/// and notify threads may be alive here, and set_var under them is UB
-fn exec_self(pin: Pin, set: &[(&str, &str)]) -> std::io::Error {
-    // argv[0] before current_exe(): the service and `cavawall start` exec us
-    // by absolute path, and after a `cargo install` over a running instance
-    // /proc/self/exe reads back as "<path> (deleted)", which will not exec.
-    // Both are checked for existence so neither can hand over a dead path;
-    // the binary's own directory or PATH is the last resort, as for a bare name
-    let program: Option<PathBuf> = env::args_os()
-        .next()
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && p.exists())
-        .or_else(|| env::current_exe().ok().filter(|p| p.exists()))
-        .or_else(cavawall::daemon);
-    let args: Vec<CString> = env::args_os()
-        .filter_map(|a| CString::new(a.as_os_str().as_bytes()).ok())
-        .collect();
-    // The lock goes through the exec open, so no moment passes without it
-    let lock = startup::LOCK_FD.load(Ordering::Relaxed);
-    let lock_text = lock.to_string();
-    let handed = (lock >= 0).then_some(("CAVAWALL_LOCK_FD", lock_text.as_str()));
-    // The next image is this instance carrying on, not a new start
-    let pinned = if let Pin::Set(o) = pin { Some(("CAVAWALL_OUTPUT", o)) } else { None };
-    let added: Vec<(&str, &str)> = std::iter::once(("CAVAWALL_REEXEC", "1")).chain(pinned).chain(handed).chain(set.iter().copied()).collect();
-    let envs: Vec<CString> = env::vars_os()
-        .filter(|(k, _)| {
-            !added.iter().any(|(a, _)| k == a) && (matches!(pin, Pin::Keep) || k != "CAVAWALL_OUTPUT")
-        })
-        .map(|(k, v)| (k.into_vec(), v.into_vec()))
-        .chain(added.iter().map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec())))
-        .filter_map(|(mut kv, v)| {
-            kv.push(b'=');
-            kv.extend(v);
-            CString::new(kv).ok()
-        })
-        .collect();
-    let Some(prog) = program.and_then(|p| CString::new(p.into_os_string().into_vec()).ok()) else {
-        return std::io::Error::new(std::io::ErrorKind::NotFound, "no path to this program");
-    };
-    let nul_terminated = |v: &[CString]| v.iter().map(|a| a.as_ptr()).chain([ptr::null()]).collect::<Vec<_>>();
-    let (argv, envp) = (nul_terminated(&args), nul_terminated(&envs));
-    close_on_exec();
-    // SAFETY: flag changes on the lock's own descriptor, then the exec; every
-    // pointer is a live CString and both arrays end in NULL
-    unsafe {
-        if lock >= 0 {
-            libc::fcntl(lock, libc::F_SETFD, 0);
-        }
-        libc::execve(prog.as_ptr(), argv.as_ptr(), envp.as_ptr());
-    }
-    let err = std::io::Error::last_os_error();
-    // Still this image: children it starts must not hold the lock open
-    if lock >= 0 {
-        // SAFETY: as above
-        unsafe { libc::fcntl(lock, libc::F_SETFD, libc::FD_CLOEXEC) };
-    }
-    err
-}
-
-/// Every descriptor past stderr closes on exec. The GPU driver opens a render
-/// node without O_CLOEXEC, so each re-exec otherwise carried one more into the
-/// next image, holding whatever was imported through it (measured: four
-/// reloads, seven open `renderD129`). Flagged rather than closed, so the
-/// driver keeps working if the exec fails
-fn close_on_exec() {
-    // SAFETY: only flags descriptors; nothing is closed until the exec
-    if unsafe { libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) } == 0 {
-        return;
-    }
-    // Before Linux 5.11: one at a time
-    let Ok(fds) = fs::read_dir("/proc/self/fd") else { return };
-    for fd in fds.flatten().filter_map(|e| e.file_name().to_str()?.parse::<libc::c_int>().ok()).filter(|&fd| fd > 2) {
-        // SAFETY: F_SETFD on a descriptor that may have closed since the
-        // listing only fails with EBADF
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-    }
 }
 
 /// What the loop watches that `AppState` does not own
@@ -723,7 +317,7 @@ impl AppState {
         // fresh start connects, with no driver loaded
         if changed.plugin {
             say!("the Hyprland plugin loaded; starting over to draw through it");
-            self.reexec_with(Pin::Keep, &[]);
+            self.reexec_with(process::Pin::Keep, &[]);
         }
         // Only a count that came from the shell follows it. Every settings
         // change rewrites the whole of shell.json, so compare before acting:
@@ -780,124 +374,20 @@ impl AppState {
         self.wallpaper_key = key;
     }
 
-    /// Answer one client. Orders that replace or end the process do not return
-    fn serve_control(&mut self, stream: &std::os::unix::net::UnixStream) {
-        use control::{Request, Response};
-        // This runs on the render thread: a client that connects and never
-        // writes would otherwise stop drawing and SIGTERM handling with it.
-        // Accepted sockets do not inherit the listener's O_NONBLOCK
-        let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(control::SERVE_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(control::SERVE_TIMEOUT));
-        let Some(req) = control::read_request(stream) else {
-            control::write_response(stream, &Response::err("unparseable request"));
-            return;
-        };
-        match req {
-            Request::Status => control::write_response(stream, &Response::ok(Some(self.status()))),
-            // Answer before acting: re-exec never comes back to write one
-            Request::Move { output } => {
-                control::write_response(stream, &Response::ok(None));
-                self.reexec_with(output.as_deref().map_or(Pin::Clear, Pin::Set), &[]);
-            }
-            Request::Refresh => {
-                control::write_response(stream, &Response::ok(None));
-                self.act_on(scheme::Changed { scheme: true, wallpaper: true, ..Default::default() });
-            }
-            Request::Stop => {
-                control::write_response(stream, &Response::ok(None));
-                self.clear_and_exit("asked to stop");
-            }
-            // Bars, mode and curve are all sampled at startup, so re-reading
-            // config means running again - the same file, never PATH
-            Request::Reload => {
-                control::write_response(stream, &Response::ok(None));
-                self.reexec();
-            }
-        }
-    }
-
-    /// Everything `cavawall status` shows. The top level describes the first
-    /// view, as it did when there was only ever one; `views` has them all
-    fn status(&self) -> serde_json::Value {
-        let first = self.views.first();
-        let look = first.map_or_else(|| self.looks.first(), |v| self.looks.get(v.look));
-        let presenter = |v: &view::View| if v.link.is_some() { "hyprland plugin" } else { "surface" };
-        let views: Vec<serde_json::Value> = self
-            .views
-            .iter()
-            .map(|v| {
-                let l = &self.looks[v.look];
-                serde_json::json!({
-                    "output": v.output,
-                    "wallpaper": l.key,
-                    "mode": l.mode,
-                    "bars": l.bar_count,
-                    "output_size": v.placed_size,
-                    "scale": v.scale,
-                    "surface_px": [v.width, v.height],
-                    "presenter": presenter(v),
-                    "monitor_dark": v.dark,
-                })
-            })
-            .collect();
-        let (placement, skip, own) = match &self.placement {
-            Placement::One => ("one", None, None),
-            Placement::All { skip, own_looks } => ("all", Some(skip), Some(if *own_looks { "wallpaper" } else { "same" })),
-        };
-        serde_json::json!({
-            "pid": std::process::id(),
-            "version": env!("CARGO_PKG_VERSION"),
-            "exe": std::env::current_exe().ok().map(|p| p.display().to_string()),
-            "config": self.config_path.display().to_string(),
-            "mode": look.map(|l| l.mode),
-            "outputs_mode": placement,
-            "output_settings": own,
-            "skip_outputs": skip,
-            "pinned_output": self.pinned_output,
-            "placed_on": first.map(|v| &v.output),
-            "covered": self.covered,
-            "outputs": self.output_state.outputs().filter_map(|o| self.output_state.info(&o)?.name).collect::<Vec<_>>(),
-            "on_fullscreen": self.on_fullscreen,
-            "output_size": first.map(|v| v.placed_size),
-            // Surface pixels per logical one: above 1 only when sharp on a scaled monitor
-            "scale": first.map_or(1.0, |v| v.scale),
-            "surface_px": first.map(|v| [v.width, v.height]),
-            "bars": look.map(|l| l.bar_count),
-            "bars_from": look.map(|l| &l.bars_from),
-            "palette": look.map(|l| l.palette_from),
-            "path_palettes": look.map(|l| l.palettes.len() - 1),
-            "framerate": self.framerate,
-            // The look whose rate every engine runs at
-            "framerate_from": self.looks.iter().find(|l| l.framerate == self.framerate).map(|l| l.framerate_from),
-            "parked": self.idle,
-            "asleep": self.audio.asleep(),
-            "capturing": self.audio.capturing(),
-            "presenter": first.map_or("surface", presenter),
-            "monitor_dark": first.is_some_and(|v| v.dark),
-            "plugin": self.plugin_presence.describe(self.plugin_socket.as_deref()),
-            "plugin_socket": self.plugin_socket,
-            "plugin_file": self.plugin_file(),
-            "disabled": false,
-            "curve_key": look.and_then(|l| l.key.as_ref()),
-            "views": views,
-        })
-    }
-
     /// Start over: a new bar count, wallpaper or config cannot be applied in
     /// place. exec keeps the PID, so the service sees its main process carry
     /// on and there is never a moment with zero or two instances
     fn reexec(&mut self) {
-        self.reexec_with(Pin::Keep, &[]);
+        self.reexec_with(process::Pin::Keep, &[]);
     }
 
     /// `reexec`, doing what `pin` says with CAVAWALL_OUTPUT and adding `set`
     /// to the environment
-    fn reexec_with(&mut self, pin: Pin, set: &[(&str, &str)]) {
+    fn reexec_with(&mut self, pin: process::Pin, set: &[(&str, &str)]) {
         // On exec our Wayland connection closes exactly as it would on a kill
         self.clear_surfaces();
-        reap_children();
-        let err = exec_self(pin, set);
+        process::reap_children();
+        let err = process::exec_self(pin, set);
         // Only reachable if the exec failed: carrying on beats dying over a
         // settings change, and the next draw repaints what was cleared. The
         // clear colour goes back, being set once at startup
@@ -980,32 +470,6 @@ impl AppState {
         }
     }
 
-    /// View `i`'s monitor went dark or lit again. Nothing drawn there shows
-    /// while dark, so it draws nothing, and capture waits once every one is
-    fn monitor_shows(&mut self, i: usize, on: bool) {
-        let v = &mut self.views[i];
-        if v.dark != on {
-            return;
-        }
-        v.dark = !on;
-        if on {
-            // What is on screen there is as old as the moment it went dark
-            v.force_full_damage = true;
-            v.redraw = true;
-        }
-        if debug_enabled() {
-            say!("{} is {}", v.output, if on { "on" } else { "off" });
-        }
-        self.sync_capture();
-    }
-
-    /// The compositor says view `id`'s monitor turned on or off
-    pub fn power_changed(&mut self, id: u32, on: bool) {
-        if let Some(i) = self.views.iter().position(|v| v.id == id) {
-            self.monitor_shows(i, on);
-        }
-    }
-
     /// View `i`'s connection failed or closed
     fn plugin_gone(&mut self, i: usize) {
         let why = self.views[i].link.as_ref().and_then(plugin::Link::reason);
@@ -1020,7 +484,7 @@ impl AppState {
             None => say!("the Hyprland plugin went away; drawing on the surface"),
         }
         let why = why.unwrap_or_default();
-        self.reexec_with(Pin::Keep, &[("CAVAWALL_PLUGIN_LEFT", why.as_str())]);
+        self.reexec_with(process::Pin::Keep, &[("CAVAWALL_PLUGIN_LEFT", why.as_str())]);
     }
 
     /// The file Hyprland loaded the plugin from, marked when it has been
@@ -1277,225 +741,6 @@ impl AppState {
         self.maybe_draw();
     }
 
-    /// Rank a connected output; lower wins, None means not eligible at all.
-    /// A pin excludes everything else outright: when `cavawall move eDP-1`
-    /// names a monitor, falling back to another would defeat the point
-    fn output_rank(&self, name: &str) -> Option<u8> {
-        if self.on_fullscreen == FullscreenPolicy::Move && self.covered.contains(name) {
-            return None;
-        }
-        match &self.pinned_output {
-            Some(pin) => (pin == name).then_some(0),
-            None => Some(u8::from(is_builtin_connector(name))),
-        }
-    }
-
-    /// The one output to be on, out of everything connected. Ties break on
-    /// name, so two externals never swap between calls
-    fn choose_output(&self) -> Option<(wl_output::WlOutput, OutputInfo, String)> {
-        self.output_state
-            .outputs()
-            .filter_map(|o| {
-                let info = self.output_state.info(&o)?;
-                // No logical size yet: the compositor has not finished
-                // describing it, and set_size would have nothing to work from
-                info.logical_size?;
-                let name = info.name.clone()?;
-                let rank = self.output_rank(&name)?;
-                Some((rank, name, o, info))
-            })
-            .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-            .map(|(_, name, o, info)| (o, info, name))
-    }
-
-    /// The look for `output` in own-look mode, from its wallpaper. None when
-    /// that wallpaper has cavawall off, or needs a look startup did not make,
-    /// which `restart` then says
-    fn look_on(&mut self, output: &str, restart: &mut bool) -> Option<usize> {
-        let known = self.shown_keys.iter().find(|(n, _)| n == output).map(|(_, k)| k.clone());
-        let key = known.unwrap_or_else(|| {
-            let key = cavawall::wallpaper::shown().on(output).and_then(wallpaper::content_key);
-            self.shown_keys.push((output.to_owned(), key.clone()));
-            key
-        });
-        if let Some(i) = self.looks.iter().position(|l| l.key == key) {
-            return Some(i);
-        }
-        let k = key.as_deref()?;
-        if self.off_keys.contains(k) {
-            return None;
-        }
-        if WallpaperConfig::load(&self.config_dir, k).ok().flatten().is_some_and(|w| w.is_disabled()) {
-            self.off_keys.insert(k.to_owned());
-            return None;
-        }
-        *restart = true;
-        None
-    }
-
-    /// Every output to draw on, and the look each draws
-    fn targets(&mut self, restart: &mut bool) -> Vec<(wl_output::WlOutput, OutputInfo, String, usize)> {
-        if matches!(self.placement, Placement::One) {
-            let paused = |name: &String| self.on_fullscreen == FullscreenPolicy::Pause && self.covered.contains(name);
-            return self.choose_output().filter(|(_, _, name)| !paused(name)).map(|(o, info, name)| (o, info, name, 0)).into_iter().collect();
-        }
-        let own_looks = matches!(self.placement, Placement::All { own_looks: true, .. });
-        // Owned before looks are found, which may read wallpapers into self
-        #[expect(clippy::needless_collect, reason = "look_on borrows self mutably, which the output list borrows")]
-        let candidates: Vec<(wl_output::WlOutput, OutputInfo, String)> = self
-            .output_state
-            .outputs()
-            .filter_map(|o| {
-                let info = self.output_state.info(&o)?;
-                info.logical_size?;
-                let name = info.name.clone()?;
-                let Placement::All { skip, .. } = &self.placement else { return None };
-                // A covered monitor hides on its own whatever the policy says
-                // to do elsewhere: every other one is drawn on already
-                let covered = self.on_fullscreen != FullscreenPolicy::Ignore && self.covered.contains(&name);
-                (!skip.contains(&name) && !covered).then_some((o, info, name))
-            })
-            .collect();
-        candidates
-            .into_iter()
-            .filter_map(|(o, info, name)| {
-                let look = if own_looks { self.look_on(&name, restart)? } else { 0 };
-                Some((o, info, name, look))
-            })
-            .collect()
-    }
-
-    /// Re-run the output policy against what is connected right now, and make
-    /// the views match. Every OutputHandler callback funnels here, so they
-    /// cannot drift apart
-    fn retarget(&mut self, qh: &QueueHandle<Self>) {
-        let mut restart = false;
-        let wanted = self.targets(&mut restart);
-        if restart {
-            say!("a monitor shows a wallpaper with settings startup did not read; starting over");
-            self.reexec();
-        }
-        // Gone, or changed under the view: a layer surface belongs to the
-        // output it was made for, so a move or a resize is a rebuild
-        let mut i = 0;
-        while i < self.views.len() {
-            let v = &self.views[i];
-            let keep = wanted.iter().any(|(_, info, name, look)| {
-                name == &v.output && *look == v.look && info.logical_size == Some(v.placed_size) && (self.sharp_scale(info) - v.scale).abs() < f64::EPSILON
-            });
-            if keep {
-                i += 1;
-            } else {
-                self.remove_view(i);
-            }
-        }
-        for (output, info, name, look) in wanted {
-            if !self.views.iter().any(|v| v.output == name) {
-                self.add_view(qh, &output, &info, name, look);
-            }
-        }
-        if self.views.is_empty() && self.startup_settled {
-            say!("nothing to show on: {}", if self.covered.is_empty() { "no usable output" } else { "covered by fullscreen" });
-        }
-        self.sync_capture();
-    }
-
-    /// Surface pixels per logical one on `info`: the monitor's own when it is
-    /// scaled up and `sharp` is on, else 1 and the compositor scales the surface
-    fn sharp_scale(&self, info: &OutputInfo) -> f64 {
-        let (Some((logical, _)), Some(mode)) = (info.logical_size, info.modes.iter().find(|m| m.current)) else { return 1.0 };
-        let scale = output_scale(mode.dimensions, logical, info.transform);
-        if self.sharp && self.viewporter.is_some() && scale > 1.0 { scale } else { 1.0 }
-    }
-
-    /// Build a layer surface on `output` for look `look` and start drawing
-    /// there
-    fn add_view(&mut self, qh: &QueueHandle<Self>, output: &wl_output::WlOutput, info: &OutputInfo, name: String, look: usize) {
-        let Some(logical) = info.logical_size else { return };
-        let scale = self.sharp_scale(info);
-        if debug_enabled() {
-            say!("placing on {name} ({}x{}, drawn at scale {scale:.3})", logical.0, logical.1);
-        }
-        let surface = self.compositor.create_surface(qh);
-        let layer = self.layer_shell.create_layer_surface(qh, surface.clone(), Layer::Bottom, Some("cavawall"), Some(output));
-        // Empty input region: a wallpaper must never take pointer focus. It
-        // has copy semantics, so it may drop once committed
-        let input_region = Region::new(&self.compositor).ok();
-        if let Some(r) = &input_region {
-            layer.set_input_region(Some(r.wl_region()));
-        }
-        let id = self.next_view;
-        self.next_view += 1;
-        let mut v = view::View::new(id, name, look, &self.looks[look], (surface, layer), logical, scale);
-        // Sharp, the buffer is the monitor's own pixels and this lays it over
-        // the logical size the compositor places the surface at
-        if scale > 1.0 {
-            v.viewport = self.viewporter.as_ref().map(|vp| vp.get_viewport(&v.surface, qh, wayland::ViewData));
-        }
-        v.lay_out(&self.looks[look]);
-        drop(input_region);
-        v.power = self.power_manager.as_ref().map(|m| m.get_output_power(output, qh, wayland::PowerData(id)));
-        if let Some(gpu) = &mut self.gpu {
-            // SAFETY: a context is current whenever there is a Gpu
-            let vgl = unsafe { view::ViewGl::new(gpu, &v.surface, (v.width, v.height), &self.looks[look]) };
-            gpu.adopt(id, vgl.egl_surface);
-            gpu.bound = None;
-            v.gl = Some(vgl);
-        }
-        if self.through_plugin {
-            let link = self.spare_link.take().map_or_else(
-                || match self.plugin_socket.as_deref().map(plugin::open) {
-                    Some((Some(link), _)) => Ok(link),
-                    Some((None, presence)) => Err(presence.describe(self.plugin_socket.as_deref())),
-                    None => Err("no socket".to_owned()),
-                },
-                Ok,
-            );
-            match link {
-                Ok(link) => {
-                    if self.poll.add(link.fd(), Source::Plugin).is_err() {
-                        self.plugin_left(Some("cannot watch the connection".to_owned()));
-                    }
-                    v.link = Some(link);
-                }
-                Err(why) => self.plugin_left(Some(why)),
-            }
-        }
-        // A fresh surface carries no frame callback and nothing parked. The
-        // configure this commit provokes is what starts it drawing
-        self.idle = self.audio.asleep();
-        self.silent_frames = 0;
-        self.views.push(v);
-    }
-
-    /// Take view `i` off its monitor
-    fn remove_view(&mut self, i: usize) {
-        let v = self.views.remove(i);
-        if let Some(link) = &v.link {
-            link.hide();
-            self.poll.remove(link.fd());
-        }
-        if let Some(gpu) = &mut self.gpu {
-            gpu.leave(v.id);
-            gpu.bound = None;
-            if let Some(vgl) = v.gl {
-                // SAFETY: a context is current, on another surface
-                unsafe { vgl.destroy(gpu) };
-            }
-        }
-        if let Some(viewport) = v.viewport {
-            viewport.destroy();
-        }
-        if let Some(power) = v.power {
-            power.destroy();
-        }
-        // Unmapped first, so the compositor repaints what it covered; the
-        // role object goes before its wl_surface, which SCTK's drop does
-        v.surface.attach(None, 0, 0);
-        v.surface.commit();
-        drop(v.layer);
-    }
-
     /// A window's fullscreen state or outputs changed, from foreign-toplevel
     pub fn recheck_toplevels(&mut self, qh: &QueueHandle<Self>) {
         let now = self.toplevels.covered(|o| self.output_state.info(o)?.name);
@@ -1624,7 +869,7 @@ impl AppState {
         // on the next commit, which the swap provides
         v.surface.frame(qh, FrameCallbackData(v.surface.clone()));
         v.frame_pending = true;
-        let mut rects = [0 as egl::Int; DAMAGE_BUCKETS * 4];
+        let mut rects = [0 as egl::Int; render::DAMAGE_BUCKETS * 4];
         // DamageMap buckets a bar by its x column, which only means anything
         // when bars are a row; a circle or a curve declares the surface
         let len = match gpu.swap_damage {

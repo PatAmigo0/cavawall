@@ -30,13 +30,13 @@ impl Dormant {
             self.key = key;
             return;
         }
-        Self::wake(Pin::Keep);
+        Self::wake(process::Pin::Keep);
     }
 
     /// Run in full again: same pid, same environment. Returns only if the
     /// exec failed, and stays off then
-    fn wake(pin: Pin) {
-        let err = exec_self(pin, &[]);
+    fn wake(pin: process::Pin) {
+        let err = process::exec_self(pin, &[]);
         say!("cannot start drawing again ({err}); staying off");
     }
 
@@ -74,10 +74,10 @@ impl Dormant {
         });
         match req {
             Request::Status => {}
-            Request::Move { output } => Self::wake(output.as_deref().map_or(Pin::Clear, Pin::Set)),
+            Request::Move { output } => Self::wake(output.as_deref().map_or(process::Pin::Clear, process::Pin::Set)),
             Request::Refresh => self.recheck(),
             Request::Stop => Self::stop("asked to stop"),
-            Request::Reload => Self::wake(Pin::Keep),
+            Request::Reload => Self::wake(process::Pin::Keep),
         }
     }
 }

@@ -119,11 +119,11 @@ impl View {
     }
 
     pub fn px(&self, v: u32) -> u32 {
-        to_px(v, self.scale)
+        geometry::to_px(v, self.scale)
     }
 
     pub fn logical(&self, v: u32) -> u32 {
-        to_logical(v, self.scale)
+        geometry::to_logical(v, self.scale)
     }
 
     /// Size and anchor the layer for `look` on the output it was made for,

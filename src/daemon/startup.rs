@@ -419,7 +419,7 @@ pub(crate) fn run() {
             // teardown waits for it
             let _ = egl.make_current(gpu.display, None, None, None);
             let _ = egl.terminate(gpu.display);
-            fatal!("cannot start again: {}", exec_self(Pin::Keep, &[("CAVAWALL_WARM", "1")]));
+            fatal!("cannot start again: {}", process::exec_self(process::Pin::Keep, &[("CAVAWALL_WARM", "1")]));
         }
         gpu
     });

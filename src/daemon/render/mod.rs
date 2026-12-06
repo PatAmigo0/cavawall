@@ -1,11 +1,32 @@
 //! Damage tracking: which pixels actually changed between frames.
 
+pub mod geometry;
 pub mod gpu;
 pub mod look;
+pub mod program;
 pub mod scene;
 pub mod view;
 
 use super::*;
+
+/// One raw cava sample as a fraction of full height. The vertex fetch
+/// normalises a u16 by 65535, so damage has to use the same divisor
+pub const BAR_UNIT: f32 = 1.0 / 65535.0;
+
+/// Most damage rectangles sent per frame
+///
+/// Bars are bucketed into columns, one rect per moved bucket rather than one
+/// per bar: this many buckets in a row, half as many mirrored, where each
+/// bucket sends a band on both sides of the line. Rect COUNT costs a
+/// compositor as well as area: measured with an SHM probe, 76 rects covering
+/// a quarter of a band cost more than one rect of the same area
+pub const DAMAGE_BUCKETS: usize = 16;
+
+/// Masks a bucket index into range. Cheaper than the bounds check it replaces,
+/// and unlike the check it cannot branch or panic inside the per-frame loop
+const DAMAGE_MASK: usize = DAMAGE_BUCKETS - 1;
+
+const _: () = assert!(DAMAGE_BUCKETS.is_power_of_two(), "DAMAGE_MASK needs a power of two");
 
 /// The affine map from OUTPUT NDC into a surface that covers only
 /// `(left, top, w, h)` of that output, as `(scale, offset, occ_map)`.

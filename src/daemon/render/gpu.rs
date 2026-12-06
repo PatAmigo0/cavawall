@@ -207,3 +207,56 @@ fn at_least(version: &str, want: (u32, u32)) -> bool {
     let mut parts = version.split(|c: char| c == '.' || c.is_whitespace()).map(|p| p.parse::<u32>().unwrap_or(0));
     (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= want
 }
+
+/// `eglSwapBuffersWithDamageKHR`, resolved once
+///
+/// Plain `eglSwapBuffers` declares the WHOLE surface damaged. Declaring what
+/// moved is what the protocol asks of a client
+///
+/// Measured on a dmabuf surface, same binary A/B'd with CAVAWALL_NO_DAMAGE:
+/// neutral, not a win. A dmabuf already IS a texture, so there is no upload to
+/// shrink; an SHM client uploads each damaged region and its cost does track
+/// damaged area. Check the protocol before trusting any damage measurement:
+///     WAYLAND_DEBUG=1 <client> 2>&1 | grep -oE 'wl_shm|zwp_linux_dmabuf_v1'
+///
+/// Worth keeping: free on both sides here, and the difference between workable
+/// and hopeless wherever the surface does go through SHM or over a wire - a
+/// VM, software rendering, waypipe
+///
+/// No GPU work either way. Every bar is still drawn; this changes only what
+/// the compositor is told to re-read
+type SwapDamageFn = unsafe extern "system" fn(
+    egl::EGLDisplay,
+    egl::EGLSurface,
+    *const egl::Int,
+    egl::Int,
+) -> egl::Boolean;
+
+/// The extension, or None when the driver lacks it and plain swaps are used
+///
+/// CAVAWALL_NO_DAMAGE=1 forces full-surface swaps, so both paths can be
+/// compared from one binary
+fn load_swap_with_damage(display: egl::Display) -> Option<SwapDamageFn> {
+    if env::var_os("CAVAWALL_NO_DAMAGE").is_some_and(|v| v != "0") {
+        return None;
+    }
+    let exts = egl.query_string(Some(display), egl::EXTENSIONS).ok()?;
+    let exts = exts.to_str().ok()?;
+    // KHR and EXT differ only in name; either is fine
+    let name = if exts.contains("EGL_KHR_swap_buffers_with_damage") {
+        "eglSwapBuffersWithDamageKHR"
+    } else if exts.contains("EGL_EXT_swap_buffers_with_damage") {
+        "eglSwapBuffersWithDamageEXT"
+    } else {
+        return None;
+    };
+    let f = egl.get_proc_address(name)?;
+    // SAFETY: eglGetProcAddress returned a pointer for this exact name, whose
+    // signature is fixed by the extension spec
+    Some(unsafe { std::mem::transmute::<extern "system" fn(), SwapDamageFn>(f) })
+}
+
+/// One unit quad in triangle-strip order: top-left, top-right, bottom-left,
+/// bottom-right. Each instance is its own strip, so bars cannot run into one
+/// another and there is nothing to index
+pub const UNIT_QUAD: [f32; 8] = [0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0];
