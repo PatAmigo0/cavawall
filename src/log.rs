@@ -209,17 +209,23 @@ pub fn prepare_crash_record() {
 ///
 /// When the log cannot be read
 pub fn tail(n: usize) -> std::io::Result<String> {
-    let text = fs::read_to_string(path())?;
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(n);
-    let mut out = String::new();
-    for l in &lines[start..] {
-        let _ = writeln!(out, "{l}");
-    }
-    Ok(out)
+    Ok(last_lines(fs::read_to_string(path())?, n))
 }
 
-use std::fmt::Write as _;
+/// The last `n` lines of `text`, each ending in a newline, cut in place
+fn last_lines(mut text: String, n: usize) -> String {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    // The newline before the last n lines; the final one ends the last line
+    let body = &text[..text.len().saturating_sub(1)];
+    let start = match n {
+        0 => text.len(),
+        _ => body.rmatch_indices('\n').nth(n - 1).map_or(0, |(i, _)| i + 1),
+    };
+    text.drain(..start);
+    text
+}
 
 /// `say!` with format arguments
 #[macro_export]
@@ -236,6 +242,15 @@ macro_rules! fatal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tail_is_the_last_lines_whole() {
+        assert_eq!(last_lines("a\nb\nc\n".to_owned(), 2), "b\nc\n");
+        assert_eq!(last_lines("a\nb\nc".to_owned(), 1), "c\n", "a last line without its newline");
+        assert_eq!(last_lines("a\nb\n".to_owned(), 5), "a\nb\n", "fewer lines than asked");
+        assert_eq!(last_lines("a\n".to_owned(), 0), "");
+        assert_eq!(last_lines(String::new(), 3), "");
+    }
 
     /// Only a crash's own line counts, not a message that names a panic
     #[test]
