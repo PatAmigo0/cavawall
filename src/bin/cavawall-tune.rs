@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 
 use cavawall::config::{self, Config, WallpaperConfig};
 use cavawall::control::{self, Request};
-use cavawall::{curve, scheme};
+use cavawall::{scheme, wallpaper};
 
 const PAGE: &str = include_str!("../assets/tune.html");
 
@@ -49,11 +49,11 @@ fn main() {
     let scheme_cfg = config.as_ref().and_then(|c| c.scheme.as_ref());
     scheme::configure_colours(scheme_cfg.and_then(|s| s.source.as_deref()), scheme_cfg.and_then(|s| s.path.as_deref()));
     cavawall::wallpaper::configure(config.as_ref().and_then(|c| c.wallpaper.as_ref()));
-    let Some(wallpaper) = curve::current_wallpaper().filter(|p| p.is_file()) else {
+    let Some(wallpaper) = wallpaper::current().filter(|p| p.is_file()) else {
         eprintln!("cavawall-tune: cannot tell which wallpaper is on screen; set [wallpaper] source in config.toml");
         std::process::exit(1);
     };
-    let Some(key) = curve::content_key(&wallpaper) else {
+    let Some(key) = wallpaper::content_key(&wallpaper) else {
         eprintln!("cavawall-tune: cannot read {}", wallpaper.display());
         std::process::exit(1);
     };
@@ -297,7 +297,7 @@ fn handle(stream: TcpStream, server: &RwLock<Site>) {
 /// size or mtime changes
 fn on_screen() -> Option<(PathBuf, String)> {
     static LAST: Mutex<Option<(PathBuf, u64, SystemTime, String)>> = Mutex::new(None);
-    let path = curve::current_wallpaper().filter(|p| p.is_file())?;
+    let path = wallpaper::current().filter(|p| p.is_file())?;
     let meta = std::fs::metadata(&path).ok()?;
     let (len, mtime) = (meta.len(), meta.modified().ok()?);
     let lock = || LAST.lock().unwrap_or_else(PoisonError::into_inner);
@@ -309,7 +309,7 @@ fn on_screen() -> Option<(PathBuf, String)> {
         return Some((path, key.clone()));
     }
     // Hashed unlocked, so a slow image never holds up another request
-    let key = curve::content_key(&path)?;
+    let key = wallpaper::content_key(&path)?;
     *lock() = Some((path.clone(), len, mtime, key.clone()));
     Some((path, key))
 }
@@ -446,7 +446,7 @@ fn context(site: &Site) -> serde_json::Value {
     serde_json::json!({
         "key": site.key,
         "wallpaper": site.wallpaper.display().to_string(),
-        "image": curve::wallpaper_size(&site.wallpaper),
+        "image": wallpaper::size(&site.wallpaper),
         "reveal_source": reveal_source(&site.wallpaper).map(|p| p.display().to_string()),
         "reveal_baked": baked.is_file(),
         "reveal_dir": reveal_dir().display().to_string(),

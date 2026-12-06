@@ -298,7 +298,7 @@ pub(crate) fn run() {
         let mut described: Vec<(PathBuf, Option<look::Wallpaper>)> = Vec::new();
         for path in shown.fallback.iter().chain(shown.named.iter().map(|(_, p)| p)) {
             if !described.iter().any(|(p, _)| p == path) {
-                described.push((path.clone(), curve::describe(path)));
+                described.push((path.clone(), wallpaper::describe(path)));
             }
         }
         let key_of = |path: &std::path::Path| described.iter().find(|(p, _)| p == path).and_then(|(_, w)| w.as_ref().map(|(k, _)| k.clone()));
@@ -327,7 +327,7 @@ pub(crate) fn run() {
         }
     } else {
         // Read unconditionally: a per-wallpaper file may choose the figure
-        let wallpaper = curve::current_wallpaper().and_then(|w| curve::describe(&w));
+        let wallpaper = wallpaper::current().and_then(|w| wallpaper::describe(&w));
         wallpaper_key = wallpaper.as_ref().map(|(key, _)| key.clone());
         match resolve(wallpaper.as_ref()) {
             Some(l) => looks.push(l),

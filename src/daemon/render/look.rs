@@ -100,7 +100,7 @@ pub struct LookGl {
     pub reveal_texture: u32,
 }
 
-/// A wallpaper key and its image size, as `curve::describe` gives them
+/// A wallpaper key and its image size, as `wallpaper::describe` gives them
 pub type Wallpaper = (String, Option<(u32, u32)>);
 
 impl Look {

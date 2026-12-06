@@ -3,7 +3,7 @@
 use cavawall::config::{self, WallpaperConfig};
 use cavawall::compositor::{self, Compositor, HyprState, Step};
 use cavawall::control::{request, Request, Response};
-use cavawall::curve;
+use cavawall::wallpaper;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use clap_complete::Shell;
 use std::os::unix::process::CommandExt;
@@ -328,15 +328,15 @@ fn set_disabled(image: Option<&Path>, off: bool) -> Result<String, String> {
     let dir = config.parent().map_or_default(Path::to_path_buf);
     let running = field("curve_key");
     let (key, what) = if let Some(p) = image {
-        let key = curve::content_key(p).ok_or_else(|| format!("cannot read {}", p.display()))?;
+        let key = wallpaper::content_key(p).ok_or_else(|| format!("cannot read {}", p.display()))?;
         (key, p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()))
     } else if let Some(key) = running.clone() {
         (key, "this wallpaper".to_owned())
     } else {
         let cfg = config::load_config(&config).ok();
         cavawall::wallpaper::configure(cfg.as_ref().and_then(|c| c.wallpaper.as_ref()));
-        let wp = curve::current_wallpaper().ok_or("cannot tell which wallpaper is on screen; name an image")?;
-        (curve::content_key(&wp).ok_or_else(|| format!("cannot read {}", wp.display()))?, "this wallpaper".to_owned())
+        let wp = wallpaper::current().ok_or("cannot tell which wallpaper is on screen; name an image")?;
+        (wallpaper::content_key(&wp).ok_or_else(|| format!("cannot read {}", wp.display()))?, "this wallpaper".to_owned())
     };
     if WallpaperConfig::load(&dir, &key)?.is_some_and(|w| w.is_disabled()) == off {
         return Ok(format!("already {} on {what}", if off { "off" } else { "drawing" }));

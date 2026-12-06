@@ -18,7 +18,7 @@ impl Dormant {
     /// The wallpaper changed, or `refresh` says it may have: stay off while
     /// the new one is off too, else run in full
     fn recheck(&mut self) {
-        let key = curve::current_wallpaper().and_then(|w| curve::content_key(&w));
+        let key = wallpaper::current().and_then(|w| wallpaper::content_key(&w));
         if key == self.key {
             return;
         }

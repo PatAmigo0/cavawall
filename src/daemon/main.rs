@@ -188,7 +188,7 @@ use render::{gpu, look, scene, view};
 use events::{Clock, Poll, Source};
 use render::{bar_band, circle_extent, curve_extent, damage_rects, moved_visibly, pixel_step, reveal_map, surface_map, BarPlacement, DamageMap, DamageShape};
 
-use cavawall::{config, control, curve, fatal, say};
+use cavawall::{config, control, curve, fatal, say, wallpaper};
 use config::WallpaperConfig;
 use cavawall::math::fma;
 use config::*;
@@ -769,7 +769,7 @@ impl AppState {
             }
             return;
         }
-        let key = curve::current_wallpaper().and_then(|w| curve::content_key(&w));
+        let key = wallpaper::current().and_then(|w| wallpaper::content_key(&w));
         let own = self.looks.first().is_some_and(|l| l.own_settings);
         if key != self.wallpaper_key && (own || self.has_settings(key.as_deref())) {
             if debug_enabled() {
@@ -1314,7 +1314,7 @@ impl AppState {
     fn look_on(&mut self, output: &str, restart: &mut bool) -> Option<usize> {
         let known = self.shown_keys.iter().find(|(n, _)| n == output).map(|(_, k)| k.clone());
         let key = known.unwrap_or_else(|| {
-            let key = cavawall::wallpaper::shown().on(output).and_then(curve::content_key);
+            let key = cavawall::wallpaper::shown().on(output).and_then(wallpaper::content_key);
             self.shown_keys.push((output.to_owned(), key.clone()));
             key
         });
@@ -1647,7 +1647,7 @@ fn key_of(path: &std::path::Path, hashed: &mut Vec<(PathBuf, Option<String>)>) -
     if let Some((_, key)) = hashed.iter().find(|(p, _)| p == path) {
         return key.clone();
     }
-    let key = curve::content_key(path);
+    let key = wallpaper::content_key(path);
     hashed.push((path.to_path_buf(), key.clone()));
     key
 }

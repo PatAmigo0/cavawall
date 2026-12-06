@@ -6,8 +6,11 @@
 //! writes nothing is read through `command`, with `cavawall refresh` from the
 //! script that changed it
 
+mod file;
 pub mod qoi;
 pub mod video;
+
+pub use file::{content_key, describe, size};
 
 use crate::config::WallpaperSource;
 use std::path::{Path, PathBuf};
