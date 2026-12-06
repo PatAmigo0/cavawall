@@ -614,3 +614,26 @@
         assert_eq!(cava_bar_counts(4096, true), (1024, 1024), "stereo limit");
         assert_eq!(cava_bar_counts(4096, false), (512, 512), "mono limit");
     }
+
+/// Two upright bars on a 200x100 output, the left one still: its box covers
+/// the right bar's width and the stretch its tip moved through, and no more
+#[test]
+fn a_moved_curve_bar_damages_only_where_its_tip_went() {
+    let bar = |x: f32| curve::Bar { pos: [x, 0.0], normal: [0.0, 1.0], reach: 0.5, width: 0.1, ..Default::default() };
+    let bars = [bar(-0.5), bar(0.5)];
+    let (prev, frame) = ([0u16, 30_000], [0u16, 32_000]);
+    let mut out = [[0; 4]; render::DAMAGE_BUCKETS];
+    let map = CurveDamage::new(&bars, 2.0, (200, 100), (0, 0), (200, 100), render::DamageShape::default());
+    assert_eq!(curve_damage_rects(&frame, &prev, &map, &mut out), Some(1));
+    let [x, y, w, h] = out[0];
+    // The right bar spans x 145..155, its tip y 38.6 up to 37.8, its base y 50
+    assert!(x > 100 && x <= 145 && x + w >= 155, "the moving bar's width only: {:?}", out[0]);
+    assert!(y <= 37 && y + h >= 39 && y + h <= 50, "the tip's travel, not the base: {:?}", out[0]);
+    assert_eq!(curve_damage_rects(&prev, &prev, &map, &mut out), Some(0), "nothing moved");
+
+    let mirrored = CurveDamage::new(&bars, 2.0, (200, 100), (0, 0), (200, 100), render::DamageShape { mirror: true, ..Default::default() });
+    assert_eq!(curve_damage_rects(&frame, &prev, &mirrored, &mut out), Some(1));
+    let [_, y, _, h] = out[0];
+    assert!(y <= 37 && y + h >= 63, "the tip reflected below the path too: {:?}", out[0]);
+    assert_eq!(curve_damage_rects(&frame, &prev, &CurveDamage::default(), &mut out), None, "no layout yet: all of it");
+}

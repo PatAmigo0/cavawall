@@ -286,6 +286,100 @@ pub(crate) fn damage_rects(frame: &[u16], prev: &[u16], map: &DamageMap, out: &m
     n
 }
 
+/// Each curve bar's place on the surface, for damage: its two base corners
+/// and the way a full-height tip reaches from them, in pixels from the top
+/// left. Laid out on configure, as `DamageMap` is
+#[derive(Default)]
+pub(crate) struct CurveDamage {
+    bars: Box<[CurveBarPx]>,
+    /// Bar index -> bucket: neighbours along a path share one
+    bucket_of: Box<[u8]>,
+    size: (f32, f32),
+    shape: DamageShape,
+}
+
+#[derive(Clone, Copy)]
+struct CurveBarPx {
+    base: [[f32; 2]; 2],
+    reach: [f32; 2],
+    /// A pixel for rounding, and how far a rounded cap reshapes past the tip
+    pad: f32,
+}
+
+impl CurveDamage {
+    pub(crate) fn new(bars: &[curve::Bar], aspect: f32, output: (u32, u32), origin: (u32, u32), size: (u32, u32), shape: DamageShape) -> Self {
+        let (hw, hh) = (output.0 as f32 * 0.5, output.1 as f32 * 0.5);
+        let (l, t) = (origin.0 as f32, origin.1 as f32);
+        // Output NDC to this surface's pixels, rows counting down
+        let px = |p: [f32; 2]| [fma(p[0], hw, hw - l), fma(p[1], -hh, hh - t)];
+        let count = bars.len().max(1);
+        let placed = |b: &curve::Bar| {
+            let c = curve::corners(b, aspect);
+            let (b0, b1, tip) = (px(c[0]), px(c[1]), px(c[2]));
+            let width = (b1[0] - b0[0]).hypot(b1[1] - b0[1]);
+            CurveBarPx { base: [b0, b1], reach: [tip[0] - b0[0], tip[1] - b0[1]], pad: fma(shape.radius, width, 1.0) }
+        };
+        Self {
+            bars: bars.iter().map(placed).collect(),
+            bucket_of: (0..bars.len()).map(|i| ((i * DAMAGE_BUCKETS / count) & DAMAGE_MASK) as u8).collect(),
+            size: (size.0 as f32, size.1 as f32),
+            shape,
+        }
+    }
+}
+
+/// Boxes covering every curve bar that moved, in surface pixels from the top
+/// left: per bucket of neighbouring bars, the box their tips moved through.
+/// None when no layout is held yet, for the whole surface
+pub(crate) fn curve_damage_rects(frame: &[u16], prev: &[u16], map: &CurveDamage, out: &mut [[i32; 4]]) -> Option<usize> {
+    if map.bars.is_empty() {
+        return None;
+    }
+    let mut boxes = [[f32::MAX, f32::MAX, f32::MIN, f32::MIN]; DAMAGE_BUCKETS];
+    let sides: &[f32] = if map.shape.mirror { &[1.0, -1.0] } else { &[1.0] };
+    for (((&new, &old), bar), &b) in frame.iter().zip(prev).zip(map.bars.iter()).zip(map.bucket_of.iter()) {
+        if new == old {
+            continue;
+        }
+        // The stretch along the bar its tip moved through, or all of it when
+        // the colour follows the height
+        let lo = if map.shape.whole_bar { 0.0 } else { f32::from(new.min(old)) * BAR_UNIT };
+        let hi = f32::from(new.max(old)) * BAR_UNIT;
+        let bx = &mut boxes[b as usize & DAMAGE_MASK];
+        for &side in sides {
+            for h in [lo * side, hi * side] {
+                for base in bar.base {
+                    let (x, y) = (fma(bar.reach[0], h, base[0]), fma(bar.reach[1], h, base[1]));
+                    bx[0] = bx[0].min(x - bar.pad);
+                    bx[1] = bx[1].min(y - bar.pad);
+                    bx[2] = bx[2].max(x + bar.pad);
+                    bx[3] = bx[3].max(y + bar.pad);
+                }
+            }
+        }
+    }
+    let (w, h) = (map.size.0 as i32, map.size.1 as i32);
+    let mut n = 0;
+    for [x0, y0, x1, y1] in boxes {
+        let (x0, y0) = (snap(x0, false).clamp(0, w), snap(y0, false).clamp(0, h));
+        let (x1, y1) = (snap(x1, true).clamp(0, w), snap(y1, true).clamp(0, h));
+        if x1 > x0 && y1 > y0 && n < out.len() {
+            out[n] = [x0, y0, x1 - x0, y1 - y0];
+            n += 1;
+        }
+    }
+    Some(n)
+}
+
+/// `v` rounded out to the damage grid, down or `up`, so boxes share edges
+const fn snap(v: f32, up: bool) -> i32 {
+    if up {
+        (v.ceil() as i32 + DAMAGE_GRID - 1).div_euclid(DAMAGE_GRID) * DAMAGE_GRID
+    } else {
+        (v.floor() as i32).div_euclid(DAMAGE_GRID) * DAMAGE_GRID
+    }
+}
+
 /// The grid damage rect edges snap to along a bar, in pixels
 const DAMAGE_GRID: i32 = 16;
 

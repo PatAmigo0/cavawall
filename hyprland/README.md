@@ -37,8 +37,10 @@ nested Hyprland on Mesa its resident memory fell from 61 to 11 MB.
 socket to `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.cavawall.sock`
 for each monitor and sends one `MSG_SETUP` on it with three descriptors
 attached: a memfd holding the scene (shader sources, uniforms, storage
-buffers, textures), a memfd holding a ring of height slots, and an eventfd
-it writes after each frame. cavawall closes the scene's memfd once sent and
+buffers, textures), a memfd holding a ring of height slots, each with the
+boxes its frame changed, and an eventfd it writes after each frame. The
+plugin damages those boxes, or the whole region when a slot says so or the
+ring has lapped what it had not read. cavawall closes the scene's memfd once sent and
 the plugin unmaps it once its GL objects hold what it carried, so the
 kernel frees it; only the heights stay mapped on both sides. A new setup
 replaces the old; closing the socket clears the bars. A connection from another process replaces every one the last

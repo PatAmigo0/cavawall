@@ -37,7 +37,7 @@ namespace {
 
     // What a setup may ask for: far past what cavawall sends, and small enough
     // that no size worked out from them can overflow
-    constexpr uint32_t MAX_SLOTS = 16, MAX_BARS = 1 << 14, MAX_SIDE = 1 << 14, MAX_VALUES = 1024;
+    constexpr uint32_t MAX_SLOTS = 16, MAX_BARS = 1 << 14, MAX_SIDE = 1 << 14, MAX_VALUES = 1024, MAX_RECTS = 64;
     constexpr uint32_t MAX_UNIFORMS = 256, MAX_BUFFERS = 16, MAX_TEXTURES = 16;
     // Programs kept from clients that left or set up again, for the next with
     // the same sources: a theme change compiles nothing
@@ -78,6 +78,8 @@ namespace {
         std::array<float, 4>        fragMapSet = {};
         // The heights slot last sent to GL, so a frame of other damage sends none
         uint64_t                    uploaded = UINT64_MAX;
+        // The newest frame Hyprland has been told the damage of, which the draw shows
+        uint64_t                    damaged = 0;
         // This frame's damage inside the bars' box: x, y, w, h
         std::vector<std::array<GLint, 4>> clips;
         // The monitor going dark or lighting up, told to cavawall
@@ -153,6 +155,8 @@ namespace {
         if (h.slots == 0 || h.slots > MAX_SLOTS || h.bars == 0 || h.bars > MAX_BARS || !ringAt<uint64_t>(c, h.sequence) ||
             !ringAt<uint16_t>(c, h.offset, size_t(h.slots) * h.bars))
             return false;
+        if (h.slots < 2 || h.rects > MAX_RECTS || !ringAt<uint32_t>(c, h.damage, size_t(h.slots) * (2 + 4 * size_t(h.rects))))
+            return false;
         if (s.w <= 0 || s.h <= 0 || s.pixelW == 0 || s.pixelW > MAX_SIDE || s.pixelH == 0 || s.pixelH > MAX_SIDE || !fits(c, s.monitor) ||
             !fits(c, s.vertex) || !fits(c, s.fragment))
             return false;
@@ -195,6 +199,39 @@ namespace {
     void damage(const SClient& c) {
         if (const auto m = target(c))
             g_pHyprRenderer->damageBox(globalBox(c, m));
+    }
+
+    // One box of a frame's damage, from the region's pixels to global logical
+    // coordinates, rounded outward
+    CBox pixelBox(const SClient& c, const PHLMONITOR& m, const int32_t* r) {
+        const auto&  s  = c.setup;
+        const double sx = double(s.w) / s.pixelW, sy = double(s.h) / s.pixelH;
+        const double x0 = std::floor(r[0] * sx), y0 = std::floor(r[1] * sy);
+        const double x1 = std::ceil((r[0] + r[2]) * sx), y1 = std::ceil((r[1] + r[3]) * sy);
+        return CBox{m->m_position.x + s.x + x0, m->m_position.y + s.y + y0, x1 - x0, y1 - y0};
+    }
+
+    // Tell Hyprland what every frame since the last changed: each slot's own
+    // boxes, or the whole region when a slot says so, the client was hidden,
+    // or more frames came than the ring still holds
+    void absorb(SClient& c, bool wasHidden) {
+        const auto  m   = target(c);
+        const auto& h   = c.setup.heights;
+        const auto* seq = ringAt<uint64_t>(c, h.sequence);
+        if (!m || !seq)
+            return;
+        const uint64_t newest = __atomic_load_n(seq, __ATOMIC_ACQUIRE);
+        const size_t   record = 2 + 4 * size_t(h.rects);
+        bool           whole  = wasHidden || c.damaged == 0 || newest - c.damaged >= h.slots;
+        for (uint64_t f = c.damaged + 1; !whole && f <= newest; ++f) {
+            const auto* r = ringAt<uint32_t>(c, size_t(h.damage) + size_t(f % h.slots) * record * sizeof(uint32_t), record);
+            whole         = !r || r[0] > h.rects;
+            for (uint32_t i = 0; !whole && i < r[0]; ++i)
+                g_pHyprRenderer->damageBox(pixelBox(c, m, reinterpret_cast<const int32_t*>(r + 2 + 4 * size_t(i))));
+        }
+        if (whole)
+            g_pHyprRenderer->damageBox(globalBox(c, m));
+        c.damaged = newest;
     }
 
     void retire(SClient& c) {
@@ -293,8 +330,9 @@ namespace {
         // Non-blocking since the setup, so this drains and stops
         uint64_t n = 0;
         while (read(fd, &n, sizeof n) == sizeof n) {}
-        c->hidden = false;
-        damage(*c);
+        const bool wasHidden = c->hidden;
+        c->hidden            = false;
+        absorb(*c, wasHidden);
         return 0;
     }
 
@@ -570,6 +608,15 @@ namespace {
         if (c.clips.empty() || !seq)
             return;
         const uint64_t    newest = __atomic_load_n(seq, __ATOMIC_ACQUIRE);
+        // The frame whose damage this draw repaints. One the ring may be
+        // overwriting is not read: the newest instead, with everything damaged
+        // again so no part keeps an older frame
+        uint64_t shown = c.damaged;
+        if (newest != 0 && (shown == 0 || newest - shown > s.heights.slots - 2)) {
+            shown     = newest;
+            c.damaged = newest;
+            damage(c);
+        }
         const SSavedState saved;
 
         glViewport(x, y, w, h);
@@ -589,7 +636,7 @@ namespace {
         }
         glBindVertexArray(c.vao);
         glBindBuffer(GL_ARRAY_BUFFER, c.heights);
-        upload(c, newest);
+        upload(c, shown);
         // Each storage binding as found, a range included, to hand back
         struct SBinding {
             GLint     buffer = 0;
@@ -773,6 +820,7 @@ namespace {
         copy(at<cava::STexture>(c, s.texturesAt, s.textures), s.textures, c.textureDescs);
         c.monitor      = text(c, s.monitor);
         c.hidden       = false;
+        c.damaged      = 0;
         c.framesSource = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, c.frames, WL_EVENT_READABLE, onFrame, &c);
         watchPower(c);
         damage(c);

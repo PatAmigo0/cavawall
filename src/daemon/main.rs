@@ -112,7 +112,7 @@ use desktop::{hypr, plugin, toplevel, wayland};
 use render::{geometry, gpu, look, program, scene, view};
 
 use events::{Clock, Poll, Source};
-use render::{bar_band, circle_extent, curve_extent, damage_rects, moved_visibly, pixel_step, reveal_map, surface_map, BarPlacement, DamageMap, DamageShape};
+use render::{bar_band, circle_extent, curve_damage_rects, curve_extent, damage_rects, moved_visibly, pixel_step, reveal_map, surface_map, BarPlacement, CurveDamage, DamageMap, DamageShape};
 
 use cavawall::{config, control, curve, fatal, say, wallpaper};
 use config::WallpaperConfig;
@@ -821,10 +821,14 @@ impl AppState {
             v.redraw = true;
             return;
         }
-        // The compositor draws: hand over the heights, and the next frame is
-        // owed at once, with no callback to wait for
-        if let Some(link) = &mut v.link {
-            link.frame(&look.frame);
+        // The compositor draws: hand over the heights and what they moved, and
+        // the next frame is owed at once, with no callback to wait for
+        if v.link.is_some() {
+            let mut boxes = [[0; 4]; render::DAMAGE_BUCKETS];
+            let moved = if v.force_full_damage { None } else { v.moved_rects(look, &mut boxes) };
+            if let Some(link) = &mut v.link {
+                link.frame(&look.frame, moved.map(|n| &boxes[..n]));
+            }
             v.prev_frame.copy_from_slice(&look.frame);
             v.force_full_damage = false;
             v.redraw = true;
@@ -833,6 +837,9 @@ impl AppState {
         // Made here rather than per configure: Hyprland sends them in pairs
         let mask = if v.mask_owed && v.gl.as_ref().is_some_and(|g| g.mask_texture != 0) { v.mask(look) } else { None };
         v.mask_owed = false;
+        // Worked out before the GL state is borrowed for the draw
+        let mut boxes = [[0; 4]; render::DAMAGE_BUCKETS];
+        let moved = if gpu.as_ref().is_some_and(|g| g.swap_damage.is_some()) && !v.force_full_damage { v.moved_rects(look, &mut boxes) } else { None };
         let (Some(gpu), Some(vgl), Some(lgl)) = (gpu.as_mut(), v.gl.as_mut(), look.gl.as_ref()) else { return };
         gpu.make_current(v.id, vgl.egl_surface);
         if let Some((bits, size)) = &mask {
@@ -870,10 +877,14 @@ impl AppState {
         v.surface.frame(qh, FrameCallbackData(v.surface.clone()));
         v.frame_pending = true;
         let mut rects = [0 as egl::Int; render::DAMAGE_BUCKETS * 4];
-        // DamageMap buckets a bar by its x column, which only means anything
-        // when bars are a row; a circle or a curve declares the surface
-        let len = match gpu.swap_damage {
-            Some(_) if !v.force_full_damage && look.mode == Mode::Bars => damage_rects(&look.frame, &v.prev_frame, &v.damage_map, &mut rects),
+        let len = match moved {
+            Some(n) if n > 0 => {
+                // EGL counts rows from the bottom
+                for (o, b) in rects.as_chunks_mut::<4>().0.iter_mut().zip(&boxes[..n]) {
+                    *o = [b[0], v.height as i32 - b[1] - b[3], b[2], b[3]];
+                }
+                n * 4
+            }
             // EGL reads zero rects as everything, so an empty list can never
             // say nothing changed: the check above skips that frame
             _ => {

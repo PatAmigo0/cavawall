@@ -36,6 +36,7 @@ pub struct View {
     /// The curve's storage buffers as uploaded: bars, widths, palettes
     pub curve_buffers: [Vec<u8>; 3],
     pub damage_map: DamageMap,
+    pub curve_damage: CurveDamage,
     /// Raw height change that moves a bar a whole pixel here
     pub pixel_step: u16,
     /// The frame on screen, for damage and to skip one that draws the same
@@ -100,6 +101,7 @@ impl View {
             curve_horizon: Vec::new(),
             curve_buffers: Default::default(),
             damage_map: DamageMap::new(look.bar_count, look.bar_width, look.bar_stride, (1, 1), look.damage_shape),
+            curve_damage: CurveDamage::default(),
             // Every change counts until a configure says how big a pixel is
             pixel_step: 1,
             prev_frame: frame,
@@ -239,6 +241,24 @@ impl View {
         matches!(look.mode, Mode::Curve) && !self.curve_bars.is_empty()
     }
 
+    /// What moved since the last frame, as boxes in this view's pixels from
+    /// its top left; None for all of it
+    pub fn moved_rects(&self, look: &Look, out: &mut [[i32; 4]; render::DAMAGE_BUCKETS]) -> Option<usize> {
+        match look.mode {
+            Mode::Bars => {
+                let mut flat = [0; render::DAMAGE_BUCKETS * 4];
+                let n = damage_rects(&look.frame, &self.prev_frame, &self.damage_map, &mut flat) / 4;
+                // EGL counts rows from the bottom
+                for (o, r) in out.iter_mut().zip(flat.as_chunks::<4>().0).take(n) {
+                    *o = [r[0], self.height as i32 - r[1] - r[3], r[2], r[3]];
+                }
+                Some(n)
+            }
+            Mode::Curve => curve_damage_rects(&look.frame, &self.prev_frame, &self.curve_damage, out),
+            Mode::Circle => None,
+        }
+    }
+
     /// The compositor granted `granted` logical pixels: size everything to
     /// it. The GL side is the caller's
     pub fn configure(&mut self, look: &Look, granted: (u32, u32)) {
@@ -251,6 +271,11 @@ impl View {
         self.force_full_damage = true;
         self.mask_owed = true;
         self.damage_map = DamageMap::new(look.bar_count, look.bar_width, look.bar_stride, (self.width, self.height), look.damage_shape);
+        if look.mode == Mode::Curve {
+            let origin = self.curve_box.map_or((0, 0), |(left, top, _, _)| (left, top));
+            let aspect = self.curve_output.0 as f32 / self.curve_output.1.max(1) as f32;
+            self.curve_damage = CurveDamage::new(&self.curve_bars, aspect, self.curve_output, origin, (self.width, self.height), look.damage_shape);
+        }
         // The longest full-volume bar: a change that moves it no whole pixel
         // moves no other bar one either
         let extent = match look.mode {

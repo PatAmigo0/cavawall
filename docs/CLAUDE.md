@@ -35,6 +35,14 @@ that built it. A packager overrides it with `RUSTFLAGS` in the environment,
 which wins over the file - the PKGBUILD does exactly that. On the author's
 machines the real build is `rust-pgo build cavawall` (PGO + BOLT).
 
+## Layout
+
+**`src/` is the library the three binaries share; `src/daemon/` is the
+visualiser's own crate root** (`[[bin]] path`), with `audio/`, `render/` and
+`desktop/` under it. Its modules glob-import the crate root as a prelude:
+one a level deeper says `use crate::*`, and `main.rs` imports back the
+module names its children reach for (`use render::{gpu, look, ...}`).
+
 ## Testing against a live compositor
 
 **Never start a test instance by hand. Use `scripts/test-instance.sh`.**
@@ -279,6 +287,12 @@ the nested compositor by its own PID, never by name.
   into unmapped code. GL state it
   touches goes back through `SSavedState`, and `make -C hyprland lint` must
   be silent.
+- **Each frame carries its damage**: the ring slot holds the boxes it
+  changed, which the plugin damages, and the draw shows the frame whose
+  damage Hyprland was told, never a newer one. A box that falls short
+  leaves stale bars no unit test sees: compare a nested shot with one from
+  a full-damage build, and `debug:log_damage` with `disable_logs = false`
+  logs every box Hyprland takes.
 - **A setup is checked before any of it is used**, as a local, and a
   refusal reaches cavawall as `MSG_REFUSED`: Hyprland's own log is off by
   default.

@@ -12,7 +12,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 const MSG_SETUP: u8 = b'S';
 const MSG_HIDE: u8 = b'H';
 const MSG_REFUSED: u8 = b'R';
@@ -22,8 +22,15 @@ const U_INT: u32 = 5;
 const T_R16UI: u32 = 1;
 const T_R8UI: u32 = 3;
 const T_RGBA8: u32 = 2;
-/// Height slots in the ring: the plugin reads the newest while the next fills
-const SLOTS: u32 = 3;
+/// Slots in the ring: the plugin reads every frame since it last looked
+/// while the next one fills
+const SLOTS: u32 = 8;
+/// Damage boxes a slot carries, one per damage bucket
+const RECTS: usize = crate::render::DAMAGE_BUCKETS;
+/// A slot's damage: a u32 count, a u32 of padding, then the boxes
+const DAMAGE_RECORD: usize = 8 + RECTS * 16;
+/// A damage count meaning the whole region
+const DAMAGE_ALL: u32 = u32::MAX;
 
 /// Where the plugin listens once loaded, beside Hyprland's own sockets. None
 /// away from Hyprland
@@ -139,9 +146,12 @@ pub fn es_source(src: &str, defines: &str, vertex: bool) -> String {
 pub struct Link {
     socket: OwnedFd,
     frames: Option<OwnedFd>,
-    /// The heights' memfd, mapped: the sequence word, then the ring of slots
+    /// The heights' memfd, mapped: the sequence word, the ring of slots, then
+    /// each slot's damage
     ring: *mut u8,
     ring_size: usize,
+    /// Where the first slot's damage starts in the mapping
+    damage_at: usize,
     bars: usize,
     sequence: u64,
 }
@@ -227,7 +237,7 @@ impl Link {
             if libc::connect(socket.as_raw_fd(), (&raw const addr).cast(), len) < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self { socket, frames: None, ring: std::ptr::null_mut(), ring_size: 0, bars: 0, sequence: 0 })
+            Ok(Self { socket, frames: None, ring: std::ptr::null_mut(), ring_size: 0, damage_at: 0, bars: 0, sequence: 0 })
         }
     }
 
@@ -311,7 +321,8 @@ impl Link {
         // would crash the compositor, so the plugin refuses it unsealed
         size_and_seal(&image, end.max(16), libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL)?;
         let bars = scene.bars as usize;
-        let ring_size = RING_AT + bars * 2 * SLOTS as usize;
+        let damage_at = (RING_AT + bars * 2 * SLOTS as usize).next_multiple_of(8);
+        let ring_size = damage_at + SLOTS as usize * DAMAGE_RECORD;
         let heights = memfd(c"cavawall-heights")?;
         size_and_seal(&heights, ring_size, libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL)?;
 
@@ -319,7 +330,7 @@ impl Link {
         let region = scene.region.map(i32::cast_unsigned);
         let fields = [
             VERSION, monitor[0], monitor[1], region[0], region[1], region[2], region[3], scene.pixels[0], scene.pixels[1], vertex[0], vertex[1], fragment[0], fragment[1],
-            RING_AT as u32, SLOTS, scene.bars, 0, scene.uniforms.len() as u32, scene.buffers.len() as u32, scene.textures.len() as u32,
+            RING_AT as u32, SLOTS, scene.bars, 0, damage_at as u32, RECTS as u32, scene.uniforms.len() as u32, scene.buffers.len() as u32, scene.textures.len() as u32,
             uniforms_at, buffers_at, textures_at,
         ];
         for v in fields {
@@ -344,6 +355,7 @@ impl Link {
             self.unmap();
             self.ring = ring.cast();
             self.ring_size = ring_size;
+            self.damage_at = damage_at;
             self.frames = Some(frames);
         }
         self.bars = bars;
@@ -353,7 +365,9 @@ impl Link {
 
     /// One frame's heights, a height a bar
     #[expect(clippy::cast_ptr_alignment, reason = "the mapping is page-aligned and the sequence word sits at its start")]
-    pub fn frame(&mut self, heights: &[u16]) {
+    /// One frame's heights, and the boxes they changed in the region's pixels
+    /// from its top left; None for all of it
+    pub fn frame(&mut self, heights: &[u16], damage: Option<&[[i32; 4]]>) {
         let Some(frames) = &self.frames else { return };
         if self.ring.is_null() || heights.len() < self.bars {
             return;
@@ -361,10 +375,17 @@ impl Link {
         let heights = crate::scene::u16_bytes(&heights[..self.bars]);
         let next = self.sequence + 1;
         let slot = RING_AT + (next % u64::from(SLOTS)) as usize * self.bars * 2;
+        let record = self.damage_at + (next % u64::from(SLOTS)) as usize * DAMAGE_RECORD;
+        let (count, rects) = match damage {
+            Some(r) if r.len() <= RECTS => (r.len() as u32, r),
+            _ => (DAMAGE_ALL, &[][..]),
+        };
         // SAFETY: the slot and the sequence word lie inside the mapping, made
         // for exactly this layout in `setup`; the plugin only reads them
         unsafe {
             std::ptr::copy_nonoverlapping(heights.as_ptr(), self.ring.add(slot), self.bars * 2);
+            std::ptr::copy_nonoverlapping(count.to_ne_bytes().as_ptr(), self.ring.add(record), 4);
+            std::ptr::copy_nonoverlapping(rects.as_ptr().cast::<u8>(), self.ring.add(record + 8), rects.len() * 16);
             (*self.ring.cast::<AtomicU64>()).store(next, Ordering::Release);
             let one = 1u64;
             libc::write(frames.as_raw_fd(), (&raw const one).cast(), 8);

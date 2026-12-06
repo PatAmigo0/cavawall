@@ -7,7 +7,7 @@
 #include <cstdint>
 
 namespace cava {
-    constexpr uint32_t VERSION = 6;
+    constexpr uint32_t VERSION = 7;
 
     // Offsets are bytes from the start of the scene's memfd, but for the
     // heights, which count from the start of theirs
@@ -51,13 +51,18 @@ namespace cava {
     };
 
     // Where each frame's heights land: a ring of `slots`, each `bars` u16,
-    // and the sequence number of the newest, written last
+    // and the sequence number of the newest, written last. Each slot's damage
+    // sits from `damage` on: a u32 count, a u32 of padding and `rects` boxes of
+    // x, y, w, h in the region's pixels from its top left; DAMAGE_ALL is all of it
     struct SHeights {
         uint32_t offset;
         uint32_t slots;
         uint32_t bars;
         uint32_t sequence; // offset of a u64 the newest slot's number sits in
+        uint32_t damage;
+        uint32_t rects;
     };
+    constexpr uint32_t DAMAGE_ALL = 0xffffffff;
 
     struct SSetup {
         uint32_t version;
