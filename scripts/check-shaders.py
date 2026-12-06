@@ -14,7 +14,6 @@ PAIRS = {
     "bars": ("vertex_shader", "fragment_shader"),
     "circle": ("circle_vertex_shader", "circle_fragment_shader"),
     "curve": ("curve_vertex_shader", "curve_fragment_shader"),
-    "mask": ("mask_vertex_shader", "mask_fragment_shader"),
 }
 
 if not shutil.which("glslangValidator"):

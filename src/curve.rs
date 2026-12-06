@@ -345,39 +345,55 @@ impl Occluder {
     }
 }
 
-/// Every occluder as triangles, each vertex carrying its shape's bit
+/// Every occluder filled into `mask`, `w` by `h` texels from the bottom row
+/// up, one bit per occluder as the curve stage tests it. `map` takes the
+/// output's NDC into the surface's, as the bars' PathScale and PathOffset do
 ///
-/// A fan from the first vertex, drawn with XOR into an integer target, fills a
-/// polygon by parity whatever its shape: every point inside is covered an odd
-/// number of times. No tessellation, and an outline that crosses itself, or
-/// winds back on itself as a ridge does, is still one shape
-#[must_use]
-pub fn occluder_triangles(occluders: &[Occluder], fit: Fit) -> Vec<MaskVertex> {
-    let mut out = Vec::new();
-    occluder_triangles_into(&mut out, occluders, fit);
-    out
-}
-
-/// `occluder_triangles` into a buffer kept between placements
-pub fn occluder_triangles_into(out: &mut Vec<MaskVertex>, occluders: &[Occluder], fit: Fit) {
-    out.clear();
+/// A texel takes a bit when its centre lies inside that outline by parity, so
+/// an outline that crosses itself, or winds back on itself as a ridge does,
+/// is still one shape. `crossings` is scratch kept between placements
+pub fn occluder_mask_into(mask: &mut Vec<u16>, crossings: &mut Vec<f32>, occluders: &[Occluder], fit: Fit, (w, h): (u32, u32), map: ([f32; 2], [f32; 2])) {
+    let (cols, rows) = (w as usize, h as usize);
+    mask.clear();
+    mask.resize(cols * rows, 0);
+    let ([sx, sy], [ox, oy]) = map;
+    let (half_w, half_h) = (w as f32 * 0.5, h as f32 * 0.5);
     for (i, o) in occluders.iter().enumerate().take(16) {
-        let poly = o.polygon(fit);
-        let bit = 1u32 << i;
-        out.reserve(poly.len().saturating_sub(2) * 3);
-        for w in poly.windows(2).skip(1) {
-            out.extend([poly[0], w[0], w[1]].map(|pos| MaskVertex { pos, bit }));
+        let poly: Vec<[f32; 2]> = o
+            .polygon(fit)
+            .iter()
+            .map(|p| [fma(fma(p[0], sx, ox), half_w, half_w), fma(fma(p[1], sy, oy), half_h, half_h)])
+            .collect();
+        if poly.len() < 3 {
+            continue;
+        }
+        let bit = 1u16 << i;
+        let (low, high) = poly.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p[1]), hi.max(p[1])));
+        // The rows whose centres the outline spans
+        let first = (low - 0.5).ceil().clamp(0.0, h as f32) as usize;
+        let past = (high - 0.5).ceil().clamp(0.0, h as f32) as usize;
+        for row in first..past {
+            let y = row as f32 + 0.5;
+            crossings.clear();
+            for (j, a) in poly.iter().enumerate() {
+                let b = poly[(j + 1) % poly.len()];
+                // Half-open, so a vertex on the line counts once
+                if (a[1] > y) != (b[1] > y) {
+                    crossings.push(fma((y - a[1]) / (b[1] - a[1]), b[0] - a[0], a[0]));
+                }
+            }
+            crossings.sort_unstable_by(f32::total_cmp);
+            let line = &mut mask[row * cols..(row + 1) * cols];
+            for span in crossings.as_chunks::<2>().0 {
+                // Texels whose centre lies in [left, right)
+                let start = (span[0] - 0.5).ceil().clamp(0.0, w as f32) as usize;
+                let end = (span[1] - 0.5).ceil().clamp(0.0, w as f32) as usize;
+                for t in &mut line[start..end.max(start)] {
+                    *t ^= bit;
+                }
+            }
         }
     }
-}
-
-/// One vertex of an occluder triangle, laid out as the mask pass reads it:
-/// two floats of position and the shape's bit, 12 bytes
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-pub struct MaskVertex {
-    pub pos: [f32; 2],
-    pub bit: u32,
 }
 
 /// How far up every occluder that cuts ALL bars reaches, per x bucket, as a
@@ -1197,29 +1213,47 @@ mod tests {
     }
 
     /// Parity fill by XOR needs every point inside a polygon covered an odd
-    /// number of times: a fan of n - 2 triangles, all carrying the shape's bit
+    /// number of times: each texel takes its shape's bit where its centre
+    /// is inside by parity
     #[test]
-    fn occluders_triangulate_into_fans_by_bit() {
+    fn occluders_fill_their_bits_by_parity() {
+        let point = |x, y| Control { x, y, scale: 1.0, angle: None, tension: 0.0 };
         let ridge = Occluder { points: seg(0.1, 0.9, 0.5), closed: false };
-        let rock = Occluder {
-            points: vec![
-                Control { x: 0.2, y: 0.2, scale: 1.0, angle: None, tension: 0.0 },
-                Control { x: 0.4, y: 0.2, scale: 1.0, angle: None, tension: 0.0 },
-                Control { x: 0.3, y: 0.4, scale: 1.0, angle: None, tension: 0.0 },
-            ]
-            .into(),
-            closed: true,
-        };
-        // The skyline gains two bottom corners: four vertices, two triangles
+        let rock = Occluder { points: vec![point(0.2, 0.2), point(0.4, 0.2), point(0.3, 0.4)].into(), closed: true };
+        // Crosses itself: the two lobes fill, the crossing does not double up
+        let bow = Occluder { points: vec![point(0.5, 0.1), point(0.9, 0.4), point(0.9, 0.1), point(0.5, 0.4)].into(), closed: true };
+        // The skyline gains two bottom corners
         assert_eq!(ridge.polygon(Fit::STRETCH).len(), 4);
         let corner = ridge.polygon(Fit::STRETCH)[2];
         assert!((corner[0] - 0.8).abs() < 1e-6 && corner[1] == -1.0, "down to the bottom edge");
         assert_eq!(rock.polygon(Fit::STRETCH).len(), 3, "a closed shape gains nothing");
-        let tris = occluder_triangles(&[ridge, rock], Fit::STRETCH);
-        assert_eq!(tris.len(), (2 + 1) * 3);
-        assert!(tris[..6].iter().all(|v| v.bit == 1));
-        assert!(tris[6..].iter().all(|v| v.bit == 2));
-        assert_eq!(std::mem::size_of::<MaskVertex>(), 12, "the stride the VAO declares");
+        let shapes = [ridge, rock, bow];
+        // A surface that is part of the output: the box's own map
+        for (size, map) in [((64, 48), ([1.0, 1.0], [0.0, 0.0])), ((50, 30), ([1.6, 2.5], [0.3, -0.4]))] {
+            let (mut mask, mut scratch) = (Vec::new(), Vec::new());
+            occluder_mask_into(&mut mask, &mut scratch, &shapes, Fit::STRETCH, size, map);
+            let (w, h) = (size.0 as f32, size.1 as f32);
+            for (i, s) in shapes.iter().enumerate() {
+                let poly: Vec<[f32; 2]> = s
+                    .polygon(Fit::STRETCH)
+                    .iter()
+                    .map(|p| [(p[0] * map.0[0] + map.1[0] + 1.0) * w / 2.0, (p[1] * map.0[1] + map.1[1] + 1.0) * h / 2.0])
+                    .collect();
+                for (t, texel) in mask.iter().enumerate() {
+                    let (x, y) = ((t % size.0 as usize) as f32 + 0.5, (t / size.0 as usize) as f32 + 0.5);
+                    let inside = (0..poly.len()).fold(false, |inside, j| {
+                        let (a, b) = (poly[j], poly[(j + 1) % poly.len()]);
+                        let crosses = (a[1] > y) != (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0];
+                        inside ^ crosses
+                    });
+                    assert_eq!(texel & (1 << i) != 0, inside, "shape {i} at texel ({x}, {y}) of {size:?}");
+                }
+            }
+        }
+        let (mut mask, mut scratch) = (Vec::new(), Vec::new());
+        occluder_mask_into(&mut mask, &mut scratch, &shapes, Fit::STRETCH, (64, 48), ([1.0, 1.0], [0.0, 0.0]));
+        assert_eq!(mask[2 * 64 + 32] & 1, 1, "under the skyline, near the bottom row");
+        assert_eq!(mask[46 * 64 + 32], 0, "above everything, near the top");
     }
 
     /// The surface may stop at an occluder's floor only where every bar is cut

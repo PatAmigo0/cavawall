@@ -726,6 +726,32 @@ pub struct GeneralConfig {
     /// On a scaled monitor, draw at its own pixels so bar edges stay sharp;
     /// false draws the logical size and the compositor scales it up, softer
     pub sharp: Option<bool>,
+    /// `all` draws on every monitor from this one process; unset draws on
+    /// one, `preferred_output` or the automatic pick
+    pub outputs: Option<Outputs>,
+    /// Monitors `outputs = "all"` leaves out, by connector name
+    pub skip_outputs: Option<Vec<String>>,
+    /// With `outputs = "all"`: `wallpaper` gives each monitor its own
+    /// wallpaper's settings, `same` gives every monitor the first one's
+    pub output_settings: Option<OutputSettings>,
+}
+
+/// `general.outputs`
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Outputs {
+    #[default]
+    One,
+    All,
+}
+
+/// `general.output_settings`
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputSettings {
+    #[default]
+    Wallpaper,
+    Same,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

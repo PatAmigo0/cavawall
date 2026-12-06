@@ -6,7 +6,7 @@
 //! `hyprland/protocol.hpp` is the other half of the wire format; the two
 //! change together
 
-use std::ffi::CStr;
+use crate::scene::{Format, Texture, Uniform, Value};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,6 @@ const MSG_REFUSED: u8 = b'R';
 const MSG_MONITOR: u8 = b'M';
 const U_FLOAT: u32 = 1;
 const U_INT: u32 = 5;
-const U_UINT: u32 = 6;
 const T_R16UI: u32 = 1;
 const T_RGBA8: u32 = 2;
 /// Height slots in the ring: the plugin reads the newest while the next fills
@@ -84,116 +83,32 @@ pub fn open(socket: &Path) -> (Option<Link>, Presence) {
     }
 }
 
-/// One uniform as the plugin sets it: its GL type code and raw values
-pub struct Uniform {
-    name: String,
-    kind: u32,
-    count: u32,
-    values: Vec<u8>,
-}
-
 /// Everything the plugin needs to draw what cavawall's own surface would
-pub struct Scene {
-    pub monitor: String,
+pub struct Scene<'a> {
+    pub monitor: &'a str,
     /// Logical pixels on the monitor, from its top left
     pub region: [i32; 4],
     /// The region's size in the pixels the shaders count in
     pub pixels: [u32; 2],
-    pub vertex: String,
-    pub fragment: String,
+    /// The GLSL ES vertex and fragment sources
+    pub sources: &'a (String, String),
     pub bars: u32,
-    uniforms: Vec<Uniform>,
-    buffers: Vec<(u32, Vec<u8>)>,
-    textures: Vec<(u32, u32, u32, u32, Vec<u8>)>,
+    pub uniforms: Vec<Uniform>,
+    /// Storage buffers by binding point
+    pub buffers: Vec<(u32, &'a [u8])>,
+    pub textures: Vec<Texture<'a>>,
 }
 
-impl Scene {
-    pub fn new(monitor: String, (region, pixels): ([i32; 4], [u32; 2]), (vertex, fragment): (String, String), bars: u32) -> Self {
-        Self { monitor, region, pixels, vertex, fragment, bars, uniforms: Vec::new(), buffers: Vec::new(), textures: Vec::new() }
-    }
-
-    /// The program's uniforms, the storage buffers bound for it and the
-    /// textures on units 0 and 1, read back from the live GL state: the same
-    /// values whichever code set them
-    ///
-    /// # Safety
-    /// A GL context is current and `program` is a linked program in it
-    pub unsafe fn capture(&mut self, program: u32) {
-        // SAFETY: the caller guarantees a current context; every buffer
-        // handed to GL below is sized for what GL writes into it
-        unsafe {
-            let mut count = 0;
-            gl::GetProgramiv(program, gl::ACTIVE_UNIFORMS, &raw mut count);
-            for i in 0..count.max(0).cast_unsigned() {
-                let mut name = [0u8; 128];
-                let (mut len, mut size, mut kind) = (0, 0, 0);
-                gl::GetActiveUniform(program, i, name.len() as i32, &raw mut len, &raw mut size, &raw mut kind, name.as_mut_ptr().cast());
-                let Ok(cname) = CStr::from_bytes_until_nul(&name) else { continue };
-                let location = gl::GetUniformLocation(program, cname.as_ptr());
-                if location < 0 {
-                    continue;
-                }
-                let (code, parts) = match kind {
-                    gl::FLOAT => (U_FLOAT, 1),
-                    gl::FLOAT_VEC2 => (U_FLOAT + 1, 2),
-                    gl::FLOAT_VEC3 => (U_FLOAT + 2, 3),
-                    gl::FLOAT_VEC4 => (U_FLOAT + 3, 4),
-                    gl::INT | gl::SAMPLER_2D | gl::UNSIGNED_INT_SAMPLER_2D | gl::INT_SAMPLER_2D => (U_INT, 1),
-                    gl::UNSIGNED_INT => (U_UINT, 1),
-                    _ => continue,
-                };
-                let mut values = vec![0u8; 16];
-                match code {
-                    U_INT => gl::GetUniformiv(program, location, values.as_mut_ptr().cast()),
-                    U_UINT => gl::GetUniformuiv(program, location, values.as_mut_ptr().cast()),
-                    _ => gl::GetUniformfv(program, location, values.as_mut_ptr().cast()),
-                }
-                values.truncate(parts * 4);
-                self.uniforms.push(Uniform { name: cname.to_string_lossy().into_owned(), kind: code, count: parts as u32, values });
-            }
-            let mut bound = 0;
-            gl::GetIntegerv(gl::SHADER_STORAGE_BUFFER_BINDING, &raw mut bound);
-            for binding in 0..8u32 {
-                let mut buffer = 0;
-                gl::GetIntegeri_v(gl::SHADER_STORAGE_BUFFER_BINDING, binding, &raw mut buffer);
-                if buffer <= 0 {
-                    continue;
-                }
-                gl::BindBuffer(gl::SHADER_STORAGE_BUFFER, buffer.cast_unsigned());
-                let mut size = 0;
-                gl::GetBufferParameteriv(gl::SHADER_STORAGE_BUFFER, gl::BUFFER_SIZE, &raw mut size);
-                let mut data = vec![0u8; size.max(0).cast_unsigned() as usize];
-                gl::GetBufferSubData(gl::SHADER_STORAGE_BUFFER, 0, data.len() as isize, data.as_mut_ptr().cast());
-                self.buffers.push((binding, data));
-            }
-            gl::BindBuffer(gl::SHADER_STORAGE_BUFFER, bound.cast_unsigned());
-            let mut active = 0;
-            gl::GetIntegerv(gl::ACTIVE_TEXTURE, &raw mut active);
-            for unit in 0..2u32 {
-                gl::ActiveTexture(gl::TEXTURE0 + unit);
-                let mut texture = 0;
-                gl::GetIntegerv(gl::TEXTURE_BINDING_2D, &raw mut texture);
-                if texture <= 0 {
-                    continue;
-                }
-                let (mut w, mut h, mut format) = (0, 0, 0);
-                gl::GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_WIDTH, &raw mut w);
-                gl::GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_HEIGHT, &raw mut h);
-                gl::GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_INTERNAL_FORMAT, &raw mut format);
-                let (w, h) = (w.max(0).cast_unsigned(), h.max(0).cast_unsigned());
-                let (code, bytes, layout, kind) = match format.cast_unsigned() {
-                    gl::R16UI => (T_R16UI, 2, gl::RED_INTEGER, gl::UNSIGNED_SHORT),
-                    _ => (T_RGBA8, 4, gl::RGBA, gl::UNSIGNED_BYTE),
-                };
-                // In usize: a u32 product wraps at 32768 squared, and GetTexImage takes no length
-                let mut data = vec![0u8; w as usize * h as usize * bytes];
-                gl::PixelStorei(gl::PACK_ALIGNMENT, 1);
-                gl::GetTexImage(gl::TEXTURE_2D, 0, layout, kind, data.as_mut_ptr().cast());
-                gl::PixelStorei(gl::PACK_ALIGNMENT, 4);
-                self.textures.push((unit, code, w, h, data));
-            }
-            gl::ActiveTexture(active.cast_unsigned());
-        }
+/// A uniform's type code as the protocol has it, its component count and
+/// its bytes
+fn encode(value: Value) -> (u32, u32, Vec<u8>) {
+    let floats = |code, v: &[f32]| (code, v.len() as u32, v.iter().flat_map(|f| f.to_ne_bytes()).collect());
+    match value {
+        Value::Float(v) => floats(U_FLOAT, &[v]),
+        Value::Vec2(v) => floats(U_FLOAT + 1, &v),
+        Value::Vec3(v) => floats(U_FLOAT + 2, &v),
+        Value::Vec4(v) => floats(U_FLOAT + 3, &v),
+        Value::Int(v) => (U_INT, 1, v.to_ne_bytes().to_vec()),
     }
 }
 
@@ -303,12 +218,13 @@ impl Link {
             [u32::try_from(at).unwrap_or(u32::MAX), u32::try_from(data.len()).unwrap_or(u32::MAX)]
         };
         let monitor = put(scene.monitor.as_bytes());
-        let vertex = put(scene.vertex.as_bytes());
-        let fragment = put(scene.fragment.as_bytes());
+        let vertex = put(scene.sources.0.as_bytes());
+        let fragment = put(scene.sources.1.as_bytes());
         let mut records = Vec::new();
         for u in &scene.uniforms {
-            let (name, values) = (put(u.name.as_bytes()), put(&u.values));
-            for v in [name[0], name[1], u.kind, u.count, values[0], values[1]] {
+            let (kind, count, bytes) = encode(u.value);
+            let (name, values) = (put(u.name.to_bytes()), put(&bytes));
+            for v in [name[0], name[1], kind, count, values[0], values[1]] {
                 records.extend_from_slice(&v.to_ne_bytes());
             }
         }
@@ -322,9 +238,13 @@ impl Link {
         }
         let buffers_at = put(&records)[0];
         records.clear();
-        for (unit, format, w, h, data) in &scene.textures {
-            let data = put(data);
-            for v in [*unit, *format, *w, *h, data[0], data[1]] {
+        for t in &scene.textures {
+            let data = put(t.data);
+            let format = match t.format {
+                Format::R16ui => T_R16UI,
+                Format::Rgba8 => T_RGBA8,
+            };
+            for v in [t.unit, format, t.size.0, t.size.1, data[0], data[1]] {
                 records.extend_from_slice(&v.to_ne_bytes());
             }
         }

@@ -23,7 +23,6 @@ use wayland_client::{
 };
 use wayland_egl::WlEglSurface;
 
-use core::ffi;
 use egl::API as egl;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -183,13 +182,17 @@ use std::{
 
 mod dormant;
 mod events;
+mod gpu;
 mod hypr;
+mod look;
 mod plugin;
 mod audio;
 mod capture;
 mod render;
+mod scene;
 mod startup;
 mod toplevel;
+mod view;
 mod wayland;
 
 use events::{Clock, Poll, Source};
@@ -211,8 +214,6 @@ const CIRCLE_VERTEX_SHADER_SRC: &str = include_str!("shaders/circle_vertex_shade
 const CIRCLE_FRAGMENT_SHADER_SRC: &str = include_str!("shaders/circle_fragment_shader.glsl");
 const CURVE_VERTEX_SHADER_SRC: &str = include_str!("shaders/curve_vertex_shader.glsl");
 const CURVE_FRAGMENT_SHADER_SRC: &str = include_str!("shaders/curve_fragment_shader.glsl");
-const MASK_VERTEX_SHADER_SRC: &str = include_str!("shaders/mask_vertex_shader.glsl");
-const MASK_FRAGMENT_SHADER_SRC: &str = include_str!("shaders/mask_fragment_shader.glsl");
 
 /// Bar width and stride in NDC, both fixed until a re-exec
 ///
@@ -571,209 +572,71 @@ struct Sources {
     held: Vec<OwnedFd>,
 }
 
-/// The fields every frame touches come first and in this order, so they
-/// share a few cache lines; repr(C) keeps the order as written
-#[repr(C)]
+/// Which monitors get bars
+enum Placement {
+    /// One: the pin, else preferred_output's or the automatic pick
+    One,
+    /// Every monitor but the skipped. `own_looks` gives each its wallpaper's
+    /// settings; without it every one draws the first look
+    All { skip: Vec<String>, own_looks: bool },
+}
+
 struct AppState {
-    /// A frame has arrived since the last draw
-    fresh: bool,
-    /// A frame is owed: a callback arrived or a configure changed the surface.
-    /// Drawn from `tick()`, never inside Wayland dispatch - a swap there reads
-    /// the socket and refills the queue, so dispatch never returns while
-    /// audio plays and every other source starves
-    redraw: bool,
-    /// A frame callback has been requested and not yet received
-    frame_pending: bool,
     /// Parked: silent, not committing, waiting for audio on the idle tick
     idle: bool,
-    /// Capture stopped while nothing can be shown
+    /// Capture stopped while nothing can show what it would make
     audio_paused: bool,
-    /// The plugin says its monitor is off, so capture waits
-    monitor_dark: bool,
+    /// No view's frame callbacks are coming: capture waits for the first one
     stalled: bool,
-    /// Next frame must declare everything: the previous heights describe a
-    /// different surface, or every pixel changed for a reason bar heights do
-    /// not capture - a new palette, a resize, coming back from parked
-    force_full_damage: bool,
     /// The compositor's socket may wake the loop: see `wants_compositor`
     compositor_armed: bool,
-    /// A configure changed the scene, which goes to the plugin once the
-    /// compositor's batch is all in
-    scene_owed: bool,
-    /// Startup-only, like the bar count: the two modes are different programs
-    /// with different uniforms and different surface geometry
-    mode: Mode,
-    /// Raw height change that moves a bar a whole pixel; smaller changes are
-    /// not drawn. Rebuilt with `damage_map`
-    pixel_step: u16,
-    /// Drawing handed to the Hyprland plugin, and the GLSL ES sources it
-    /// compiles; None draws on this process's own surface
-    link: Option<plugin::Link>,
-    es_sources: Option<(String, String)>,
-    /// Why frames do or do not go through the plugin, and where it listens,
-    /// for `status`
-    plugin_presence: plugin::Presence,
-    plugin_socket: Option<std::path::PathBuf>,
-    /// Frames made in a row while the last drawn one's callback was still
-    /// out, and whether that has paused capture until it comes
-    unanswered: u32,
     silent_frames: u32,
-    width: u32,
-    height: u32,
-    bar_count: u32,
     clock: Clock,
-    /// One raw cava frame, reused. It is also the whole per-frame vertex
-    /// payload: everything else about a bar is a uniform or gl_InstanceID
-    cava_buffer: Box<[u8]>,
-    /// The frame on screen, for the damage comparison and to skip a frame
-    /// that would draw the same pixels
-    prev_frame: Box<[u8]>,
-    /// The per-bar heights, persistently mapped; None on a context too old
-    /// for it, where each frame respecifies the buffer instead
-    ring: Option<HeightRing>,
-    /// None when the driver has no swap-with-damage extension; then every frame
-    /// declares the whole surface, exactly as before
-    swap_damage: Option<SwapDamageFn>,
-    egl_display: egl::Display,
-    egl_surface: egl::Surface,
-    /// Kept because event_loop.run's callback hands back only &mut AppState,
-    /// and `tick()` draws, which requests frame callbacks
+    /// The rate every engine runs at: the highest any look asks for
+    framerate: u32,
+    /// Every set of settings in use, and every monitor drawn on. Looks are
+    /// made at startup and never removed, so a view's index into them holds
+    looks: Vec<look::Look>,
+    views: Vec<view::View>,
+    next_view: u32,
+    /// None while the Hyprland plugin draws: no EGL, no GL, no driver
+    gpu: Option<gpu::Gpu>,
+    /// Frames go through the Hyprland plugin, one connection per view
+    through_plugin: bool,
+    /// Why frames do or do not go through the plugin, and where it listens
+    plugin_presence: plugin::Presence,
+    plugin_socket: Option<PathBuf>,
+    /// The connection startup made, for the first view
+    spare_link: Option<plugin::Link>,
+    placement: Placement,
+    /// The wallpaper each output showed when last read, in own-look mode, and
+    /// wallpapers found turned off
+    shown_keys: Vec<(String, Option<String>)>,
+    off_keys: HashSet<String>,
+    /// The one wallpaper otherwise: what `[general] outputs` unset follows
+    wallpaper_key: Option<String>,
     qh: QueueHandle<Self>,
-    surface: WlSurface,
-    /// Name of the output we currently have a mapped surface on. None means
-    /// nothing is drawn: either no output has been chosen yet, or the one we
-    /// were on went away
-    placed_on: Option<String>,
-    /// Every descriptor the loop sleeps on, and when the next frame is due
     poll: Poll,
-    /// Capture and cava's analysis, in process
     audio: audio::Audio,
     registry_state: RegistryState,
     output_state: OutputState,
     layer_shell: LayerShell,
-    layer_surface: LayerSurface,
-    wl_egl_surface: WlEglSurface,
-    egl_config: egl::Config,
-    egl_context: egl::Context,
-    /// The per-instance height buffer draw() streams into. The program, vertex
-    /// array and static quad need no handle: bound once at startup, never
-    /// rebound. The SSBO is the other exception - the palette is re-uploaded
-    height_vbo: u32,
-    /// Kept so the palette can be re-uploaded in place
-    gradient_colors_ssbo: u32,
-    /// Every palette in upload order, each already in gradient order: the
-    /// wallpaper's first, then each curve path's own
-    palettes: Box<[Vec<ConfigColor>]>,
-    /// Where each palette sits in the SSBO, which every bar of a path with
-    /// its own palette is told, through `palette_ssbo`; 0 when no path has one
-    palette_slots: Box<[PaletteSlot]>,
-    palette_ssbo: u32,
-    /// The wallpaper's own palette or config.toml's, for `status`
-    palette_from: &'static str,
-    /// `[scheme] colors`, and some stop has a role to follow
-    follow_colors: bool,
-    /// None when neither the palette nor the bar count follows the shell
+    compositor: CompositorState,
+    viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
+    conn: Connection,
+    /// None when neither the palette, the bar count, a wallpaper nor the
+    /// plugin is followed
     watch: Option<scheme::Watch>,
-    /// Bar geometry in NDC, kept so the damage map can be rebuilt on a resize
-    bar_width: f32,
-    bar_stride: f32,
-    /// Bar-to-pixel mapping, rebuilt only when the surface size changes
-    damage_map: DamageMap,
-    /// What a moved tip changes besides itself, fixed by the compiled styles
-    damage_shape: DamageShape,
-    /// Byte size of `heights`, for the per-frame upload. Constant, so it is not
-    /// re-derived from the slice every frame
-    frame_bytes: GLsizeiptr,
-    /// Where the row goes in bars mode
-    bars_at: BarPlacement,
-    /// Which config file this instance read, for `status`, and the directory
-    /// holding it and `wallpapers/`
+    /// Which config file this instance read, and the directory holding it
+    /// and `wallpapers/`
     config_path: PathBuf,
     config_dir: PathBuf,
-    /// Where `bar_count` came from, for `status`: the figure, the wallpaper,
-    /// the shell or config, after a curve's own path counts
-    bars_from: String,
-    /// cava's rate, and whether the wallpaper's file or config.toml set it
-    framerate: u32,
-    framerate_from: &'static str,
-    /// The shared count came from the shell's setting, so a change there
-    /// re-execs. False whenever something more specific set it
-    bars_follow_shell: bool,
-    /// That shared count: what a new setting in the shell is compared with
-    bars_pool: u32,
-    circle: CircleGeom,
-    /// Curve mode only. Kept so the bars can be rebuilt in configure: normals
-    /// are perpendicular in PIXEL space, which depends on the output's aspect
-    /// ratio, and that is not known until a surface is configured
-    curve_paths: Box<[curve::PathSpec]>,
-    path_ssbo: u32,
-    width_ssbo: u32,
-    /// Every bar, built when an output is chosen and uploaded on the next
-    /// configure, refilled in place so a placement keeps the allocation. The
-    /// bars depend on the OUTPUT's shape, since normals are perpendicular in
-    /// pixel space and the crop follows the output's aspect, so a configure
-    /// that only resizes the surface does not change them
-    curve_bars: Vec<curve::Bar>,
-    /// Occluders as authored, in IMAGE coordinates; index i is mask bit 1 << i.
-    /// Where they land depends on how the wallpaper crops onto the output, so
-    /// they are rasterised only once one is known
-    occluders: Box<[curve::Occluder]>,
-    /// The bits every bar tests: only those occluders can cut the surface
-    common_mask: u16,
-    /// Rasterises the occluders; None when there are none
-    mask: Option<MaskPass>,
-    /// How high the occluders every bar tests reach, in output coordinates.
-    /// Kept so the bounding box can stop where nothing is visible below
-    curve_horizon: Vec<f32>,
-    /// Scratch for occluder_floor, and the mask's triangles: kept between
-    /// placements like the two above
-    horizon_scratch: Vec<f32>,
-    mask_tris: Vec<curve::MaskVertex>,
-    curve_fit: FitMode,
-    /// The wallpaper this instance was started for, and whether it had
-    /// settings of its own. With a look at the new wallpaper's file they
-    /// answer the only question a wallpaper change asks: would this still
-    /// draw the same thing?
-    curve_key: Option<String>,
-    own_settings: bool,
     /// Wallpapers with a curve still in config.toml rather than a file
     legacy_curves: HashSet<String>,
-    /// The bar VAO and program. Bound at startup; kept so the mask pass can
-    /// hand the pipeline back after rasterising the occluders
-    vao: u32,
-    program: u32,
-    /// The wallpaper's pixel size, when its format could be read
-    curve_image: Option<(u32, u32)>,
-    /// Where the curve surface sits on the output, in output pixels:
-    /// (left, top, width, height). None means the whole output
-    curve_box: Option<(u32, u32, u32, u32)>,
-    /// Output size, which stops being `width`/`height` the moment the surface
-    /// is smaller than the output it is on
-    curve_output: (u32, u32),
-    /// Output width over height. Normals are unit length in pixels, and NDC
-    /// stretches x by this
-    aspect_location: gl::types::GLint,
-    /// Sizes in pixels for the rounded tips; -1, so ignored, when rounding
-    /// is compiled out
-    surface_px_location: gl::types::GLint,
-    output_px_location: gl::types::GLint,
-    /// Where the surface's top left sits on the output, logical pixels
-    surface_origin: (u32, u32),
-    /// The reveal image's size when bars show one, for the crop that maps a
-    /// fragment to its texel
-    reveal_size: Option<(u32, u32)>,
-    reveal_map_location: gl::types::GLint,
-    /// Kept because the matte tone follows the palette, which a live scheme
-    /// can change under us
-    matte_color_location: gl::types::GLint,
-    path_scale_location: gl::types::GLint,
-    path_offset_location: gl::types::GLint,
-    /// Only read to restore the clear colour if a re-exec fails; it is set once
-    /// at startup now rather than per frame
+    /// Only read to restore the clear colour if a re-exec fails
     background_color: [f32; 4],
-    /// Explicit output pin: CAVAWALL_OUTPUT, else the config's
-    /// preferred_output. None means choose automatically - an external
-    /// monitor if one is connected, the built-in panel otherwise
+    /// Explicit output pin: CAVAWALL_OUTPUT, else preferred_output with one
+    /// monitor. None chooses: an external monitor first, else the panel
     pinned_output: Option<String>,
     /// `general.on_fullscreen`, and the monitors a visible fullscreen window
     /// covers right now. Empty and untouched when the policy is ignore
@@ -790,25 +653,12 @@ struct AppState {
     /// Windows from the foreign-toplevel protocol, where Hyprland's IPC is
     /// not there to ask
     toplevels: toplevel::Toplevels,
-    /// Logical size that surface was built for, so an unrelated output
-    /// property change does not tear it down and rebuild it for nothing
-    placed_size: Option<(i32, i32)>,
-    /// Surface pixels per logical one: the monitor's own when drawing sharp,
-    /// else 1
-    scale: f64,
     /// `general.sharp`; without a viewporter too, the compositor scales a
     /// logical buffer
     sharp: bool,
-    viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
-    viewport: Option<wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport>,
-    /// False until the startup roundtrip has enumerated every output. Outputs
-    /// are announced one at a time, so acting on the first one to arrive meant
-    /// placing on the laptop panel and then moving to the external monitor a
-    /// moment later - a visible flash of bars on the wrong screen at login
+    /// False until the startup roundtrip has enumerated every output, so the
+    /// first placement sees them all rather than flashing onto the first
     startup_settled: bool,
-    compositor: CompositorState,
-    /// Same reason, for the roundtrip in clear_and_exit and reexec
-    conn: Connection,
 }
 
 impl AppState {
@@ -816,111 +666,126 @@ impl AppState {
     /// compositor is left with a clean surface rather than our last set of
     /// bars. Without this a hard kill leaves that frame visible on the
     /// background until something else forces a repaint
-    fn clear_and_exit(&self, why: &str) -> ! {
+    fn clear_and_exit(&mut self, why: &str) -> ! {
         self.clear_and_exit_with(why, 0)
     }
 
     /// `code` 1 has systemd's Restart=on-failure start us again
-    fn clear_and_exit_with(&self, why: &str, code: i32) -> ! {
+    fn clear_and_exit_with(&mut self, why: &str, code: i32) -> ! {
         say!("stopping: {why}");
         cavawall::log::exited(why);
         cavawall::notify::send(NotifyEvent::Stop, &format!("stopped: {why}"));
-        self.clear_surface();
+        self.clear_surfaces();
         control::unbind();
         std::process::exit(code);
     }
 
-    /// Present one transparent frame and wait for it to reach the compositor.
-    /// Hyprland does not reliably repaint under a layer surface that just
-    /// vanishes, so leaving without this burns the last bars onto the wallpaper
-    ///
-    /// Nothing to clear when unplaced: the surface was closed or never mapped
-    fn clear_surface(&self) {
-        // The plugin clears when its socket closes, at exit; the surface was
-        // never shown
-        if self.placed_on.is_none() || self.link.is_some() {
-            return;
+    /// Present one transparent frame on every surface shown and wait for them
+    /// to reach the compositor: Hyprland does not reliably repaint under a
+    /// layer surface that just vanishes. The plugin clears when its socket
+    /// closes, at exit
+    fn clear_surfaces(&mut self) {
+        let Some(gpu) = &mut self.gpu else { return };
+        let mut cleared = false;
+        for v in &self.views {
+            let Some(vgl) = &v.gl else { continue };
+            gpu.make_current(v.id, vgl.egl_surface);
+            // SAFETY: a context is current on this view's surface
+            unsafe {
+                gl::Viewport(0, 0, v.width as GLsizei, v.height as GLsizei);
+                gl::ClearColor(0.0, 0.0, 0.0, 0.0);
+                gl::Clear(gl::COLOR_BUFFER_BIT);
+            }
+            let _ = egl.swap_buffers(gpu.display, vgl.egl_surface);
+            cleared = true;
         }
-        unsafe {
-            gl::ClearColor(0.0, 0.0, 0.0, 0.0);
-            gl::Clear(gl::COLOR_BUFFER_BIT);
-        }
-        let _ = egl.swap_buffers(self.egl_display, self.egl_surface);
-        // Round-trip so the commit reaches the compositor before our objects
+        gpu.bound = None;
+        // Round-trip so the commits reach the compositor before our objects
         // are destroyed
-        let _ = self.conn.roundtrip();
+        if cleared {
+            let _ = self.conn.roundtrip();
+        }
     }
 
     /// Act on the external watches: a new palette, a new bar count or a new
-    /// wallpaper. An event source, so this runs only when a file changed
-    ///
-    /// Unplaced is fine: a context is always current, on the last surface if
-    /// not a live one, and clear_surface skips the clear when nothing is shown.
-    /// It has to drain regardless - the source is level-triggered
+    /// wallpaper. An event source, so this runs only when a file changed. It
+    /// has to drain regardless: the source is level-triggered
     pub fn poll_external(&mut self) {
         let changed = self.watch.as_mut().map_or_default(scheme::Watch::take);
         self.act_on(changed);
     }
 
+    /// Whether `key` has settings of its own, looked for now, so a file
+    /// written since startup counts
+    fn has_settings(&self, key: Option<&str>) -> bool {
+        key.is_some_and(|k| self.legacy_curves.contains(k) || WallpaperConfig::path(&self.config_dir, k).exists())
+    }
+
     /// What poll_external does with a set of changes; `cavawall refresh`
     /// comes here directly
     fn act_on(&mut self, changed: scheme::Changed) {
-        // Ordered so the common case (nothing changed) never reaches
-        // debug_enabled(). The watch is otherwise unobservable from outside
         if (changed.scheme || changed.shell || changed.wallpaper || changed.plugin) && debug_enabled() {
-            say!(
-                "watch fired scheme={} shell={} wallpaper={} plugin={}",
-                changed.scheme, changed.shell, changed.wallpaper, changed.plugin
-            );
+            say!("watch fired scheme={} shell={} wallpaper={} plugin={}", changed.scheme, changed.shell, changed.wallpaper, changed.plugin);
         }
         // Whatever the link was, it went to the plugin before this one. A
-        // fresh start connects, and leaves the surface unmapped
+        // fresh start connects, with no driver loaded
         if changed.plugin {
             say!("the Hyprland plugin loaded; starting over to draw through it");
+            self.reexec_with(Pin::Keep, &[]);
+        }
+        // Only a count that came from the shell follows it. Every settings
+        // change rewrites the whole of shell.json, so compare before acting:
+        // an unrelated toggle must not restart the visualiser
+        if changed.shell
+            && let Some(n) = scheme::bar_count()
+            && self.looks.iter().any(|l| l.bars_follow_shell && l.bars_pool != n)
+        {
             self.reexec();
         }
-        // Bars first: a changed count re-execs, which re-reads the scheme on the
-        // way up anyway, so resolving colours before that would be thrown away
-        //
-        // Only when the running count came from the shell. A curve, a circle or
-        // a wallpaper that names its own count wins over it, and comparing
-        // against the shell anyway would re-exec on every settings change
-        if changed.shell && self.bars_follow_shell {
-            // Every settings change rewrites the whole of shell.json, so most
-            // wake-ups here are about something else. Compare before acting:
-            // an unrelated toggle must not restart the visualiser
-            if scheme::bar_count().is_some_and(|n| n != self.bars_pool) {
-                self.reexec();
-            }
-        }
-        // Same reasoning as the bar count, and the same answer: a curve is
-        // resolved against ONE wallpaper, and everything downstream of that
-        // choice - which shader program, how many bars, how big a surface -
-        // is fixed at startup. Rebuilding all of it in place would be a second
-        // implementation of startup; re-exec is the one that already works
+        // A look is resolved against one wallpaper, and everything downstream -
+        // the program, the bar count, the surface - is fixed at startup.
+        // Re-exec is the implementation of startup that already works
         if changed.wallpaper {
-            let key = curve::current_wallpaper().and_then(|w| curve::content_key(&w));
-            // Nothing to do when neither the old wallpaper nor the new one has
-            // settings of its own: both draw the defaults, and restarting to
-            // keep drawing the same thing is churn seen as a flicker. The new
-            // one's file is looked for now, so one written since startup counts
-            let wanted = key.as_deref().is_some_and(|k| {
-                self.legacy_curves.contains(k) || WallpaperConfig::path(&self.config_dir, k).exists()
-            });
-            if key != self.curve_key && (self.own_settings || wanted) {
-                if debug_enabled() {
-                    say!(
-                        "wallpaper changed {:?} -> {key:?}, restarting",
-                        self.curve_key
-                    );
-                }
-                self.reexec();
-            }
-            self.curve_key = key;
+            self.wallpaper_changed();
         }
         if changed.scheme {
             self.reload_colors();
         }
+    }
+
+    /// A wallpaper changed somewhere. Nothing to do when neither side has
+    /// settings of its own: both draw the defaults, and restarting to keep
+    /// drawing the same thing is churn seen as a flicker
+    fn wallpaper_changed(&mut self) {
+        if matches!(self.placement, Placement::All { own_looks: true, .. }) {
+            let shown = cavawall::wallpaper::shown();
+            let mut hashed: Vec<(PathBuf, Option<String>)> = Vec::new();
+            let mut restart = false;
+            for i in 0..self.shown_keys.len() {
+                let key = shown.on(&self.shown_keys[i].0).and_then(|p| key_of(p, &mut hashed));
+                let old = &self.shown_keys[i].1;
+                if key != *old && (self.has_settings(old.as_deref()) || self.has_settings(key.as_deref())) {
+                    if debug_enabled() {
+                        say!("wallpaper on {} changed {old:?} -> {key:?}, restarting", self.shown_keys[i].0);
+                    }
+                    restart = true;
+                }
+                self.shown_keys[i].1 = key;
+            }
+            if restart {
+                self.reexec();
+            }
+            return;
+        }
+        let key = curve::current_wallpaper().and_then(|w| curve::content_key(&w));
+        let own = self.looks.first().is_some_and(|l| l.own_settings);
+        if key != self.wallpaper_key && (own || self.has_settings(key.as_deref())) {
+            if debug_enabled() {
+                say!("wallpaper changed {:?} -> {key:?}, restarting", self.wallpaper_key);
+            }
+            self.reexec();
+        }
+        self.wallpaper_key = key;
     }
 
     /// Answer one client. Orders that replace or end the process do not return
@@ -937,45 +802,11 @@ impl AppState {
             return;
         };
         match req {
-            Request::Status => {
-                let data = serde_json::json!({
-                    "pid": std::process::id(),
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "exe": std::env::current_exe().ok().map(|p| p.display().to_string()),
-                    "config": self.config_path.display().to_string(),
-                    "mode": self.mode,
-                    "pinned_output": self.pinned_output,
-                    "placed_on": self.placed_on,
-                    "covered": self.covered,
-                    "outputs": self.output_state.outputs().filter_map(|o| self.output_state.info(&o)?.name).collect::<Vec<_>>(),
-                    "on_fullscreen": self.on_fullscreen,
-                    "output_size": self.placed_size,
-                    // Surface pixels per logical one: above 1 only when sharp on a scaled monitor
-                    "scale": self.scale,
-                    "surface_px": [self.width, self.height],
-                    "bars": self.bar_count,
-                    "bars_from": self.bars_from,
-                    "palette": self.palette_from,
-                    "path_palettes": self.palettes.len() - 1,
-                    "framerate": self.framerate,
-                    "framerate_from": self.framerate_from,
-                    "parked": self.idle,
-                    "asleep": self.audio.asleep(),
-                    "capturing": self.audio.capturing(),
-                    "presenter": if self.link.is_some() { "hyprland plugin" } else { "surface" },
-                    "monitor_dark": self.monitor_dark,
-                    "plugin": self.plugin_presence.describe(self.plugin_socket.as_deref()),
-                    "plugin_socket": self.plugin_socket,
-                    "plugin_file": self.plugin_file(),
-                    "disabled": false,
-                    "curve_key": self.curve_key,
-                });
-                control::write_response(stream, &Response::ok(Some(data)));
-            }
+            Request::Status => control::write_response(stream, &Response::ok(Some(self.status()))),
             // Answer before acting: re-exec never comes back to write one
             Request::Move { output } => {
                 control::write_response(stream, &Response::ok(None));
-                self.reexec_pinned(output.as_deref().map_or(Pin::Clear, Pin::Set));
+                self.reexec_with(output.as_deref().map_or(Pin::Clear, Pin::Set), &[]);
             }
             Request::Refresh => {
                 control::write_response(stream, &Response::ok(None));
@@ -994,161 +825,197 @@ impl AppState {
         }
     }
 
-    /// Start over, because the bar count changed and cannot be changed in place
-    ///
-    /// It reaches the GPU as an index buffer sized once at startup, and reaches
-    /// cava as a config written to that child's stdin at exec time. Neither is
-    /// reachable from here, so a fresh process is the only honest way to apply
-    /// a new count - which is why colours update live and this does not
-    ///
-    /// exec, rather than a stop and start. exec keeps the PID, so the service
-    /// sees its main process carry on and every guard built on "is one
-    /// running" stays true right through the swap - there is never a moment
-    /// with zero or two instances. The environment carries over too, so a
-    /// CAVAWALL_OUTPUT pin set by `cavawall move` survives the restart
+    /// Everything `cavawall status` shows. The top level describes the first
+    /// view, as it did when there was only ever one; `views` has them all
+    fn status(&self) -> serde_json::Value {
+        let first = self.views.first();
+        let look = first.map_or_else(|| self.looks.first(), |v| self.looks.get(v.look));
+        let presenter = |v: &view::View| if v.link.is_some() { "hyprland plugin" } else { "surface" };
+        let views: Vec<serde_json::Value> = self
+            .views
+            .iter()
+            .map(|v| {
+                let l = &self.looks[v.look];
+                serde_json::json!({
+                    "output": v.output,
+                    "wallpaper": l.key,
+                    "mode": l.mode,
+                    "bars": l.bar_count,
+                    "output_size": v.placed_size,
+                    "scale": v.scale,
+                    "surface_px": [v.width, v.height],
+                    "presenter": presenter(v),
+                    "monitor_dark": v.dark,
+                })
+            })
+            .collect();
+        let (placement, skip, own) = match &self.placement {
+            Placement::One => ("one", None, None),
+            Placement::All { skip, own_looks } => ("all", Some(skip), Some(if *own_looks { "wallpaper" } else { "same" })),
+        };
+        serde_json::json!({
+            "pid": std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "exe": std::env::current_exe().ok().map(|p| p.display().to_string()),
+            "config": self.config_path.display().to_string(),
+            "mode": look.map(|l| l.mode),
+            "outputs_mode": placement,
+            "output_settings": own,
+            "skip_outputs": skip,
+            "pinned_output": self.pinned_output,
+            "placed_on": first.map(|v| &v.output),
+            "covered": self.covered,
+            "outputs": self.output_state.outputs().filter_map(|o| self.output_state.info(&o)?.name).collect::<Vec<_>>(),
+            "on_fullscreen": self.on_fullscreen,
+            "output_size": first.map(|v| v.placed_size),
+            // Surface pixels per logical one: above 1 only when sharp on a scaled monitor
+            "scale": first.map_or(1.0, |v| v.scale),
+            "surface_px": first.map(|v| [v.width, v.height]),
+            "bars": look.map(|l| l.bar_count),
+            "bars_from": look.map(|l| &l.bars_from),
+            "palette": look.map(|l| l.palette_from),
+            "path_palettes": look.map(|l| l.palettes.len() - 1),
+            "framerate": self.framerate,
+            // The look whose rate every engine runs at
+            "framerate_from": self.looks.iter().find(|l| l.framerate == self.framerate).map(|l| l.framerate_from),
+            "parked": self.idle,
+            "asleep": self.audio.asleep(),
+            "capturing": self.audio.capturing(),
+            "presenter": first.map_or("surface", presenter),
+            "monitor_dark": first.is_some_and(|v| v.dark),
+            "plugin": self.plugin_presence.describe(self.plugin_socket.as_deref()),
+            "plugin_socket": self.plugin_socket,
+            "plugin_file": self.plugin_file(),
+            "disabled": false,
+            "curve_key": look.and_then(|l| l.key.as_ref()),
+            "views": views,
+        })
+    }
+
+    /// Start over: a new bar count, wallpaper or config cannot be applied in
+    /// place. exec keeps the PID, so the service sees its main process carry
+    /// on and there is never a moment with zero or two instances
     fn reexec(&mut self) {
-        self.reexec_pinned(Pin::Keep);
+        self.reexec_with(Pin::Keep, &[]);
     }
 
-    /// `reexec`, doing what `pin` says with CAVAWALL_OUTPUT
-    fn reexec_pinned(&mut self, pin: Pin) {
+    /// `reexec`, doing what `pin` says with CAVAWALL_OUTPUT and adding `set`
+    /// to the environment
+    fn reexec_with(&mut self, pin: Pin, set: &[(&str, &str)]) {
         // On exec our Wayland connection closes exactly as it would on a kill
-        self.clear_surface();
+        self.clear_surfaces();
         reap_children();
-        let err = exec_self(pin, &[]);
-        // Only reachable if the exec failed. Carrying on at the old bar count
-        // beats dying over a settings change: the surface just cleared gets
-        // repainted by the next draw, so the visible cost is one blank frame
-        //
-        // The clear colour has to go back: it is set once at startup now, so
-        // the transparent one above would otherwise stand for the session
-        unsafe {
-            gl::ClearColor(
-                self.background_color[0],
-                self.background_color[1],
-                self.background_color[2],
-                self.background_color[3],
-            );
+        let err = exec_self(pin, set);
+        // Only reachable if the exec failed: carrying on beats dying over a
+        // settings change, and the next draw repaints what was cleared. The
+        // clear colour goes back, being set once at startup
+        if self.gpu.is_some() {
+            let [r, g, b, a] = self.background_color;
+            // SAFETY: a context is current whenever there is a Gpu
+            unsafe { gl::ClearColor(r, g, b, a) };
         }
-        say!("re-exec failed, keeping {} bars: {err}", self.bar_count);
+        say!("re-exec failed, carrying on as before: {err}");
     }
 
-    /// Re-resolve the palettes against the current scheme and re-upload them
+    /// Re-resolve the palettes against the current scheme and re-upload them.
+    /// Nothing reachable from here changes a stop COUNT, so no geometry is
+    /// invalidated and the next frame draws in the new colours
     ///
-    /// Cheap enough to do inline: one small buffer upload, no pipeline rebuild,
-    /// no surface reconfigure. Nothing reachable from here can change a stop
-    /// COUNT - a role the scheme lacks falls back to that stop's own hex rather
-    /// than dropping it - so every slot stays put, no geometry is invalidated
-    /// and the next frame simply draws in the new colours
-    ///
-    /// A scheme that will not read or parse leaves the current palette alone
-    /// instead of falling back to the static one. The file is written while we
-    /// may be reading it, and a momentary flash of the fallback palette every
+    /// A scheme that will not read leaves the palettes alone: it is written
+    /// while we may be reading it, and a flash of the fallback palette each
     /// time the wallpaper changes would be worse than a frame of staleness
     fn reload_colors(&mut self) {
-        // `cavawall refresh` asks too, and must not switch a static palette to
-        // live colours
-        if !self.follow_colors {
+        // `cavawall refresh` asks too, and must not switch a static palette
+        // to live colours
+        if !self.looks.iter().any(|l| l.follow_colors) {
             return;
         }
-        let Some(live) = scheme::colours() else {
+        let Some(live) = scheme::colours() else { return };
+        for li in 0..self.looks.len() {
+            if !self.looks[li].follow_colors {
+                continue;
+            }
+            self.looks[li].recolour(&live);
+            if let Some(gpu) = &mut self.gpu {
+                gpu.bound = None;
+                // SAFETY: a context is current whenever there is a Gpu
+                unsafe { self.looks[li].upload_colours() };
+            }
+            for i in 0..self.views.len() {
+                if self.views[i].look != li {
+                    continue;
+                }
+                // Every bar is repainted in new colours, which heights do not
+                // describe
+                self.views[i].force_full_damage = true;
+                self.send_scene(i);
+            }
+        }
+    }
+
+    /// Hand the plugin what view `i` would show. Whenever that changes
+    fn send_scene(&mut self, i: usize) {
+        if self.views[i].link.is_none() {
             return;
+        }
+        let li = self.views[i].look;
+        let reveal = self.looks[li].reveal_pixels();
+        let mut link = self.views[i].link.take();
+        let result = {
+            let (view, look) = (&self.views[i], &self.looks[li]);
+            let mask = view.mask(look);
+            match (view.scene(look, mask.as_ref(), reveal.as_ref()), link.as_mut()) {
+                (Some(scene), Some(link)) => link.setup(&scene),
+                _ => Ok(()),
+            }
         };
-        let rgba: Vec<Vec<[f32; 4]>> = self.palettes.iter().map(|p| resolve_stops(p, Some(&live))).collect();
-        debug_palette("reloaded", &rgba[0]);
-        // Every bar is repainted in new colours, which bar heights do not
-        // describe: without this the next frame would declare only the bars
-        // that moved and leave the rest in the old palette on screen
-        self.force_full_damage = true;
-        let buf = gradient_buffer(&rgba);
-        let mean = palette_mean(&rgba[0]);
-        unsafe {
-            // The matte tone is the palette's mean, so a new palette means a
-            // new tone; leaving it would flatten toward the old scheme
-            gl::Uniform3f(self.matte_color_location, mean[0], mean[1], mean[2]);
-            gl::BindBuffer(gl::SHADER_STORAGE_BUFFER, self.gradient_colors_ssbo);
-            gl::BufferData(
-                gl::SHADER_STORAGE_BUFFER,
-                buf.len() as GLsizeiptr,
-                buf.as_ptr().cast::<ffi::c_void>(),
-                gl::STATIC_DRAW,
-            );
-            gl::BindBufferBase(gl::SHADER_STORAGE_BUFFER, 0, self.gradient_colors_ssbo);
-            gl::BindBuffer(gl::SHADER_STORAGE_BUFFER, 0);
-        }
-        self.send_scene();
-    }
-
-    /// Hand the plugin what the surface would show, read back from the GL
-    /// state the surface draws with. Whenever that state changes
-    fn send_scene(&mut self) {
-        // Placed in logical pixels; the shaders count in the surface's own
-        let (o, logical) = (self.surface_origin, |v: u32| self.logical(v) as i32);
-        let region = [logical(o.0), logical(o.1), logical(self.width), logical(self.height)];
-        let pixels = [self.width, self.height];
-        let (Some(link), Some(sources), Some(monitor)) = (&mut self.link, &self.es_sources, &self.placed_on) else { return };
-        let mut scene = plugin::Scene::new(monitor.clone(), (region, pixels), sources.clone(), self.bar_count);
-        // SAFETY: a context is current, and the program is the one linked at
-        // startup
-        unsafe { scene.capture(self.program) };
-        if let Err(e) = link.setup(&scene) {
+        self.views[i].link = link;
+        if let Err(e) = result {
             say!("the setup did not reach the Hyprland plugin ({e})");
-            self.plugin_gone();
+            self.plugin_gone(i);
         }
     }
 
-    /// The plugin's socket has something: word on its monitor, or its going
+    /// A plugin socket has something: word on its monitor, or its going
     fn plugin_heard(&mut self) {
-        let Some(link) = &self.link else { return };
-        match link.receive() {
-            plugin::Heard::Nothing => {}
-            plugin::Heard::Monitor(on) => self.monitor_shows(on),
-            plugin::Heard::Gone(why) => self.plugin_left(why),
+        for i in 0..self.views.len() {
+            let Some(link) = &self.views[i].link else { continue };
+            match link.receive() {
+                plugin::Heard::Nothing => {}
+                plugin::Heard::Monitor(on) => self.monitor_shows(i, on),
+                plugin::Heard::Gone(why) => self.plugin_left(why),
+            }
         }
     }
 
-    /// The plugin's monitor went dark or lit again. Nothing it draws shows
+    /// View `i`'s monitor went dark or lit again. Nothing drawn there shows
     /// while dark, and no frame callback says so, so capture waits here
-    fn monitor_shows(&mut self, on: bool) {
-        if self.monitor_dark != on {
+    fn monitor_shows(&mut self, i: usize, on: bool) {
+        if self.views[i].dark != on {
             return;
         }
-        self.monitor_dark = !on;
+        self.views[i].dark = !on;
         if debug_enabled() {
-            say!("the plugin's monitor is {}", if on { "on; capture resumed" } else { "off; capture paused" });
+            say!("{} is {}", self.views[i].output, if on { "on" } else { "off" });
         }
-        if on && self.audio_paused && self.placed_on.is_some() && !self.stalled {
-            self.audio.set_active(true);
-            self.audio_paused = false;
-            self.clock.restart(Instant::now());
-        } else if !on && !self.audio_paused {
-            self.audio.set_active(false);
-            self.audio_paused = true;
-        }
+        self.sync_capture();
     }
 
-    /// The plugin closed or was unloaded: the surface, built all along and
-    /// never shown, takes over
-    fn plugin_gone(&mut self) {
-        let why = self.link.as_ref().and_then(plugin::Link::reason);
+    /// View `i`'s connection failed or closed
+    fn plugin_gone(&mut self, i: usize) {
+        let why = self.views[i].link.as_ref().and_then(plugin::Link::reason);
         self.plugin_left(why);
     }
 
+    /// The plugin closed, refused a scene or was unloaded. Its surfaces were
+    /// never given a driver, so the next image, told why, draws on them
     fn plugin_left(&mut self, why: Option<String>) {
-        if let Some(link) = self.link.take() {
-            self.poll.remove(link.fd());
-        }
-        // The surface finds a dark monitor out itself, by its frame callbacks
-        if self.monitor_dark {
-            self.monitor_shows(true);
-        }
         match &why {
             Some(why) => say!("the Hyprland plugin turned the scene down ({why}); drawing on the surface"),
             None => say!("the Hyprland plugin went away; drawing on the surface"),
         }
-        self.plugin_presence = why.map_or(plugin::Presence::Closed, plugin::Presence::Declined);
-        self.force_full_damage = true;
-        self.redraw = true;
+        let why = why.unwrap_or_default();
+        self.reexec_with(Pin::Keep, &[("CAVAWALL_PLUGIN_LEFT", why.as_str())]);
     }
 
     /// The file Hyprland loaded the plugin from, marked when it has been
@@ -1168,13 +1035,14 @@ impl AppState {
             if let Err(e) = queue.dispatch_pending(&mut self) {
                 Self::connection_lost(&e.to_string());
             }
-            if self.stalled && !self.frame_pending {
+            if self.stalled && self.views.iter().any(|v| !v.frame_pending) {
                 self.resume();
             }
             // Configures come in pairs; the scene goes once both are in
-            if self.scene_owed {
-                self.scene_owed = false;
-                self.send_scene();
+            for i in 0..self.views.len() {
+                if std::mem::take(&mut self.views[i].scene_owed) {
+                    self.send_scene(i);
+                }
             }
             // A frame callback dispatched just now lets a waiting frame go
             // here, not after the next wakeup
@@ -1250,25 +1118,31 @@ impl AppState {
 
     /// Frames come on the clock: not while paused, and not asleep, when only
     /// sound brings one
-    const fn on_clock(&self) -> bool {
+    fn on_clock(&self) -> bool {
         !self.audio_paused && !self.audio.asleep()
     }
 
     /// Whether the compositor's events wake the loop rather than wait for
     /// the next frame to read them: no frames are coming, or one is made
     /// and waits on a callback
-    const fn wants_compositor(&self) -> bool {
+    fn wants_compositor(&self) -> bool {
         self.audio_paused
             || self.audio.asleep()
-            || self.placed_on.is_none()
-            || (self.fresh && !self.idle && (!self.redraw || self.frame_pending))
+            || self.views.is_empty()
+            || (!self.idle && self.views.iter().any(|v| v.fresh && (!v.redraw || v.frame_pending)))
     }
 
-    /// Draw when both halves are in: the compositor wants a frame, and the
-    /// analysis has made one. Whichever arrives second draws it
+    /// Draw each view whose two halves are in: its compositor wants a frame,
+    /// and the analysis has made one. Whichever arrives second draws it
     fn maybe_draw(&mut self) {
-        if self.redraw && self.fresh && !self.frame_pending && !self.idle && self.placed_on.is_some() {
-            self.draw();
+        if self.idle {
+            return;
+        }
+        for i in 0..self.views.len() {
+            let v = &self.views[i];
+            if v.redraw && v.fresh && !v.frame_pending {
+                self.draw(i);
+            }
         }
     }
 
@@ -1279,9 +1153,12 @@ impl AppState {
         if let Err(e) = events::sync(queue, self) {
             Self::connection_lost(&e);
         }
-        // The last drawn frame's callback is still out a whole frame later
-        self.unanswered = if self.frame_pending { self.unanswered + 1 } else { 0 };
-        if self.clock.period * self.unanswered > STALL {
+        // Each view's last drawn frame's callback still out a whole frame later
+        for v in &mut self.views {
+            v.unanswered = if v.frame_pending { v.unanswered + 1 } else { 0 };
+        }
+        let period = self.clock.period;
+        if !self.views.is_empty() && self.views.iter().all(|v| period * v.unanswered > STALL) {
             self.stall();
             return;
         }
@@ -1289,16 +1166,14 @@ impl AppState {
         self.clock.made(now);
     }
 
-    /// The compositor has shown nothing for `STALL`: the output is off or
-    /// locked. Capture and the analysis wait for the callback that is still
-    /// out, which comes once it shows the surface again
+    /// No compositor has shown anything for `STALL`: the outputs are off or
+    /// locked. Capture waits for a callback, which comes once one shows again
     fn stall(&mut self) {
         if debug_enabled() {
-            say!("no frame callback for {} frames; capture paused", self.unanswered);
+            say!("no frame callback for {STALL:?} on any monitor; capture paused");
         }
-        self.audio.set_active(false);
-        self.audio_paused = true;
         self.stalled = true;
+        self.sync_capture();
     }
 
     fn resume(&mut self) {
@@ -1306,25 +1181,43 @@ impl AppState {
             say!("frame callback back; capture resumed");
         }
         self.stalled = false;
-        self.unanswered = 0;
-        if self.audio_paused && self.placed_on.is_some() {
-            self.audio.set_active(true);
-            self.audio_paused = false;
+        for v in &mut self.views {
+            v.unanswered = 0;
+        }
+        self.sync_capture();
+    }
+
+    /// Capture runs while something can show it: a view on a lit monitor
+    /// whose frames are being answered. What was queued across a pause is
+    /// stale, and the clock starts over
+    fn sync_capture(&mut self) {
+        let wanted = !self.stalled && self.views.iter().any(|v| !v.dark);
+        if wanted != self.audio_paused {
+            return;
+        }
+        self.audio.set_active(wanted);
+        self.audio_paused = !wanted;
+        if wanted {
             self.clock.restart(Instant::now());
         }
     }
 
-    /// One frame of analysis, unless the sleep timer has it asleep
+    /// One frame of analysis for every look, unless the sleep timer has it
+    /// asleep
     fn on_audio_tick(&mut self) {
         if self.audio_paused {
             return;
         }
-        match self.audio.tick(&mut self.cava_buffer) {
+        match self.audio.tick() {
             Ok(true) => {}
             Ok(false) => return,
             Err(e) => self.clear_and_exit_with(&e, 1),
         }
-        let loud = !is_silent(&self.cava_buffer);
+        let mut loud = false;
+        for l in &mut self.looks {
+            l.frame.copy_from_slice(&self.audio.frame(l.engine)[..l.frame.len()]);
+            loud |= !is_silent(&l.frame);
+        }
         if loud {
             self.silent_frames = 0;
         } else {
@@ -1340,33 +1233,36 @@ impl AppState {
         sound && !self.audio_paused && (self.audio.asleep() || self.clock.rides(now))
     }
 
-    /// A new frame is in `cava_buffer`; `loud` says whether it is over the
+    /// A new frame is in every look; `loud` says whether any is over the
     /// silence threshold
     fn frames_arrived(&mut self, loud: bool) {
-        self.fresh = true;
+        for v in &mut self.views {
+            v.fresh = true;
+        }
         if self.idle {
             if !loud {
                 return;
             }
             self.idle = false;
-            // Parked frames were never presented, so prev_frame describes one
-            // older than what is on screen
-            self.force_full_damage = true;
-            self.redraw = true;
-        } else if self.silent_frames > SILENT_GRACE_FRAMES && self.prev_frame.iter().any(|&b| b != 0) {
+            // Parked frames were never presented, so each prev_frame describes
+            // one older than what is on screen
+            for v in &mut self.views {
+                v.force_full_damage = true;
+                v.redraw = true;
+            }
+        } else if self.silent_frames > SILENT_GRACE_FRAMES && self.views.iter().any(|v| v.prev_frame.iter().any(|&b| b != 0)) {
             // Silent is not zero: bars under the threshold are still a few
             // pixels tall, and parking froze them on screen as a line. Present
-            // one flat frame first and park on the next silent one; zero height
-            // is a degenerate quad in every mode, so nothing is left behind
-            self.cava_buffer.fill(0);
+            // flat frames first and park on the next silent one; zero height is
+            // a degenerate quad in every mode, so nothing is left behind
+            for l in &mut self.looks {
+                l.frame.fill(0);
+            }
         } else if self.silent_frames > SILENT_GRACE_FRAMES {
             // PARK: no draw and no commit. Hyprland damages a layer by its
-            // geometry on any commit, buffer attached or not, so even a
-            // bufferless one recomposites the band. The grace lets the bars
-            // finish falling first: with monstercat=1.5 and noise_reduction=60
-            // a tone cut from full volume decays below the threshold in 8
-            // frames (0.18s); the rest of the 23 (0.51s) is hysteresis, so a
-            // gap between tracks does not park and unpark repeatedly
+            // geometry on any commit, so even a bufferless one recomposites the
+            // band. The grace lets the bars finish falling first, and a gap
+            // between tracks does not park and unpark repeatedly
             if debug_enabled() {
                 say!("parking (silent_frames={})", self.silent_frames);
             }
@@ -1376,14 +1272,9 @@ impl AppState {
         self.maybe_draw();
     }
 
-    /// Leave the way SIGTERM does. `panic = "abort"` skips all cleanup, so
-    /// panicking instead leaves the last frame burnt onto the wallpaper
-    ///
-    /// Rank a connected output; lower wins, None means "not eligible at all".
-    ///
-    /// A pin excludes everything else outright rather than merely preferring
-    /// the pinned output - when `cavawall move eDP-1` names a monitor, falling
-    /// back to another would defeat the point
+    /// Rank a connected output; lower wins, None means not eligible at all.
+    /// A pin excludes everything else outright: when `cavawall move eDP-1`
+    /// names a monitor, falling back to another would defeat the point
     fn output_rank(&self, name: &str) -> Option<u8> {
         if self.on_fullscreen == FullscreenPolicy::Move && self.covered.contains(name) {
             return None;
@@ -1394,19 +1285,15 @@ impl AppState {
         }
     }
 
-    /// The output we should be on, out of everything currently connected
-    ///
-    /// Ties break on name purely so the choice is stable: two externals must
-    /// not swap between calls and rebuild the surface each time
-    ///
-    /// Hands back the name it resolved, so the caller does not clone it again
+    /// The one output to be on, out of everything connected. Ties break on
+    /// name, so two externals never swap between calls
     fn choose_output(&self) -> Option<(wl_output::WlOutput, OutputInfo, String)> {
         self.output_state
             .outputs()
             .filter_map(|o| {
                 let info = self.output_state.info(&o)?;
-                // No logical size yet means the compositor has not finished
-                // describing it; set_size would have nothing to work from
+                // No logical size yet: the compositor has not finished
+                // describing it, and set_size would have nothing to work from
                 info.logical_size?;
                 let name = info.name.clone()?;
                 let rank = self.output_rank(&name)?;
@@ -1416,124 +1303,188 @@ impl AppState {
             .map(|(_, name, o, info)| (o, info, name))
     }
 
-    /// Re-run the whole output policy against what is connected right now, and
-    /// move if the answer changed. Every OutputHandler callback funnels here,
-    /// so the three cannot drift apart
-    fn retarget(&mut self, qh: &QueueHandle<Self>) {
-        // Drop a placement whose output is gone before choosing a new one.
-        // Checked against the live output list rather than trusting which
-        // output the callback named, so this holds no matter what order
-        // OutputState applies the removal in
-        //
-        // Borrowed, not cloned: `placed_on` and `output_state` are separate
-        // fields, so both shared borrows coexist
-        let still_connected = self.placed_on.as_deref().is_none_or(|current| {
-            self.output_state
-                .outputs()
-                .filter_map(|o| self.output_state.info(&o))
-                .any(|i| i.name.as_deref() == Some(current))
+    /// The look for `output` in own-look mode, from its wallpaper. None when
+    /// that wallpaper has cavawall off, or needs a look startup did not make,
+    /// which `restart` then says
+    fn look_on(&mut self, output: &str, restart: &mut bool) -> Option<usize> {
+        let known = self.shown_keys.iter().find(|(n, _)| n == output).map(|(_, k)| k.clone());
+        let key = known.unwrap_or_else(|| {
+            let key = cavawall::wallpaper::shown().on(output).and_then(curve::content_key);
+            self.shown_keys.push((output.to_owned(), key.clone()));
+            key
         });
-        if !still_connected {
-            self.placed_on = None;
-            self.placed_size = None;
+        if let Some(i) = self.looks.iter().position(|l| l.key == key) {
+            return Some(i);
         }
+        let k = key.as_deref()?;
+        if self.off_keys.contains(k) {
+            return None;
+        }
+        if WallpaperConfig::load(&self.config_dir, k).ok().flatten().is_some_and(|w| w.is_disabled()) {
+            self.off_keys.insert(k.to_owned());
+            return None;
+        }
+        *restart = true;
+        None
+    }
 
-        let chosen = self
-            .choose_output()
-            .filter(|(_, _, name)| !(self.on_fullscreen == FullscreenPolicy::Pause && self.covered.contains(name)));
-        let Some((output, info, name)) = chosen else {
-            if self.placed_on.is_some() {
-                say!("nothing to show on: {}", if self.covered.is_empty() { "no usable output" } else { "covered by fullscreen" });
+    /// Every output to draw on, and the look each draws
+    fn targets(&mut self, restart: &mut bool) -> Vec<(wl_output::WlOutput, OutputInfo, String, usize)> {
+        if matches!(self.placement, Placement::One) {
+            let paused = |name: &String| self.on_fullscreen == FullscreenPolicy::Pause && self.covered.contains(name);
+            return self.choose_output().filter(|(_, _, name)| !paused(name)).map(|(o, info, name)| (o, info, name, 0)).into_iter().collect();
+        }
+        let own_looks = matches!(self.placement, Placement::All { own_looks: true, .. });
+        // Owned before looks are found, which may read wallpapers into self
+        #[expect(clippy::needless_collect, reason = "look_on borrows self mutably, which the output list borrows")]
+        let candidates: Vec<(wl_output::WlOutput, OutputInfo, String)> = self
+            .output_state
+            .outputs()
+            .filter_map(|o| {
+                let info = self.output_state.info(&o)?;
+                info.logical_size?;
+                let name = info.name.clone()?;
+                let Placement::All { skip, .. } = &self.placement else { return None };
+                // A covered monitor hides on its own whatever the policy says
+                // to do elsewhere: every other one is drawn on already
+                let covered = self.on_fullscreen != FullscreenPolicy::Ignore && self.covered.contains(&name);
+                (!skip.contains(&name) && !covered).then_some((o, info, name))
+            })
+            .collect();
+        candidates
+            .into_iter()
+            .filter_map(|(o, info, name)| {
+                let look = if own_looks { self.look_on(&name, restart)? } else { 0 };
+                Some((o, info, name, look))
+            })
+            .collect()
+    }
+
+    /// Re-run the output policy against what is connected right now, and make
+    /// the views match. Every OutputHandler callback funnels here, so they
+    /// cannot drift apart
+    fn retarget(&mut self, qh: &QueueHandle<Self>) {
+        let mut restart = false;
+        let wanted = self.targets(&mut restart);
+        if restart {
+            say!("a monitor shows a wallpaper with settings startup did not read; starting over");
+            self.reexec();
+        }
+        // Gone, or changed under the view: a layer surface belongs to the
+        // output it was made for, so a move or a resize is a rebuild
+        let mut i = 0;
+        while i < self.views.len() {
+            let v = &self.views[i];
+            let keep = wanted.iter().any(|(_, info, name, look)| {
+                name == &v.output && *look == v.look && info.logical_size == Some(v.placed_size) && (self.sharp_scale(info) - v.scale).abs() < f64::EPSILON
+            });
+            if keep {
+                i += 1;
+            } else {
+                self.remove_view(i);
             }
-            self.hide();
-            return;
-        };
-        if self.placed_on.as_deref() == Some(name.as_str())
-            && self.placed_size == info.logical_size
-            && (self.sharp_scale(&info) - self.scale).abs() < f64::EPSILON
-        {
-            return; // already there, same size - nothing worth rebuilding for
         }
-        self.place_on(qh, &output, &info, name);
+        for (output, info, name, look) in wanted {
+            if !self.views.iter().any(|v| v.output == name) {
+                self.add_view(qh, &output, &info, name, look);
+            }
+        }
+        if self.views.is_empty() && self.startup_settled {
+            say!("nothing to show on: {}", if self.covered.is_empty() { "no usable output" } else { "covered by fullscreen" });
+        }
+        self.sync_capture();
     }
 
-    /// The path's bounding box in output pixels, or None to keep the whole
-    /// output
-    ///
-    /// Bars are angled, so the box is the hull of every bar at full volume,
-    /// not just of the path. A box that saves little is not worth the mapping:
-    /// below a fifth saved this returns None and the surface stays whole
-    fn curve_bbox(&self) -> Option<(u32, u32, u32, u32)> {
-        if self.curve_bars.is_empty() {
-            return None;
-        }
-        let (ow, oh) = (self.width as f32, self.height as f32);
-        let (x0, y0, x1, y1) = curve::bounds(&self.curve_bars, ow / oh.max(1.0), self.bars_at.mirror);
-        // NDC -> pixels, y flipped: NDC counts up, a margin counts down
-        let (pad, hw, hh) = (2.0, ow * 0.5, oh * 0.5);
-        let left = fma(x0, hw, hw - pad).floor().clamp(0.0, ow);
-        let right = fma(x1, hw, hw + pad).ceil().clamp(0.0, ow);
-        let top = fma(y1, -hh, hh - pad).floor().clamp(0.0, oh);
-        let bottom = fma(y0, -hh, hh + pad).ceil().clamp(0.0, oh);
-        // The occluder cuts the box too: every fragment below the ridge is
-        // discarded, so the surface never has to reach down there. On a
-        // ridgeline that sits high in the frame this is the difference
-        // between a band and a strip
-        let bottom = self
-            .horizon_floor(left / ow, right / ow)
-            .map_or(bottom, |h| bottom.min(fma(h, -oh, oh + pad).ceil().clamp(0.0, oh)));
-        let (w, h) = ((right - left).max(1.0), (bottom - top).max(1.0));
-        if w * h > ow * oh * 0.8 {
-            return None;
-        }
-        Some((left as u32, top as u32, w as u32, h as u32))
+    /// Surface pixels per logical one on `info`: the monitor's own when it is
+    /// scaled up and `sharp` is on, else 1 and the compositor scales the surface
+    fn sharp_scale(&self, info: &OutputInfo) -> f64 {
+        let (Some((logical, _)), Some(mode)) = (info.logical_size, info.modes.iter().find(|m| m.current)) else { return 1.0 };
+        let scale = output_scale(mode.dimensions, logical, info.transform);
+        if self.sharp && self.viewporter.is_some() && scale > 1.0 { scale } else { 1.0 }
     }
 
-    /// How this wallpaper's coordinates land on an output of this size
-    ///
-    /// Without a readable image size there is nothing to crop against, so the
-    /// image is taken as already output-shaped
-    fn fit_for(&self, out: (u32, u32)) -> curve::Fit {
-        match (self.curve_fit, self.curve_image) {
-            (FitMode::Cover, Some(image)) => curve::Fit::cover(image, out),
-            _ => curve::Fit::STRETCH,
+    /// Build a layer surface on `output` for look `look` and start drawing
+    /// there
+    fn add_view(&mut self, qh: &QueueHandle<Self>, output: &wl_output::WlOutput, info: &OutputInfo, name: String, look: usize) {
+        let Some(logical) = info.logical_size else { return };
+        let scale = self.sharp_scale(info);
+        if debug_enabled() {
+            say!("placing on {name} ({}x{}, drawn at scale {scale:.3})", logical.0, logical.1);
         }
+        let surface = self.compositor.create_surface(qh);
+        let layer = self.layer_shell.create_layer_surface(qh, surface.clone(), Layer::Bottom, Some("cavawall"), Some(output));
+        // Empty input region: a wallpaper must never take pointer focus. It
+        // has copy semantics, so it may drop once committed
+        let input_region = Region::new(&self.compositor).ok();
+        if let Some(r) = &input_region {
+            layer.set_input_region(Some(r.wl_region()));
+        }
+        let id = self.next_view;
+        self.next_view += 1;
+        let mut v = view::View::new(id, name, look, &self.looks[look], (surface, layer), logical, scale);
+        // Sharp, the buffer is the monitor's own pixels and this lays it over
+        // the logical size the compositor places the surface at
+        if scale > 1.0 {
+            v.viewport = self.viewporter.as_ref().map(|vp| vp.get_viewport(&v.surface, qh, wayland::ViewData));
+        }
+        v.lay_out(&self.looks[look]);
+        drop(input_region);
+        if let Some(gpu) = &mut self.gpu {
+            // SAFETY: a context is current whenever there is a Gpu
+            let vgl = unsafe { view::ViewGl::new(gpu, &v.surface, (v.width, v.height), &self.looks[look]) };
+            gpu.adopt(id, vgl.egl_surface);
+            gpu.bound = None;
+            v.gl = Some(vgl);
+        }
+        if self.through_plugin {
+            let link = self.spare_link.take().map_or_else(
+                || match self.plugin_socket.as_deref().map(plugin::open) {
+                    Some((Some(link), _)) => Ok(link),
+                    Some((None, presence)) => Err(presence.describe(self.plugin_socket.as_deref())),
+                    None => Err("no socket".to_owned()),
+                },
+                Ok,
+            );
+            match link {
+                Ok(link) => {
+                    if self.poll.add(link.fd(), Source::Plugin).is_err() {
+                        self.plugin_left(Some("cannot watch the connection".to_owned()));
+                    }
+                    v.link = Some(link);
+                }
+                Err(why) => self.plugin_left(Some(why)),
+            }
+        }
+        // A fresh surface carries no frame callback and nothing parked. The
+        // configure this commit provokes is what starts it drawing
+        self.idle = self.audio.asleep();
+        self.silent_frames = 0;
+        self.views.push(v);
     }
 
-    /// The lowest any silhouette drops across `x0..x1`, as a height above the
-    /// bottom of the output, or None when none of them do
-    ///
-    /// Below this nothing is drawn at any x in the range, so it is a floor
-    /// for the surface and not just for one column
-    fn horizon_floor(&self, x0: f32, x1: f32) -> Option<f32> {
-        let n = self.curve_horizon.len();
-        if n < 2 {
-            return None;
-        }
-        let last = n - 1;
-        let lo = (x0.clamp(0.0, 1.0) * last as f32).floor() as usize;
-        let hi = (x1.clamp(0.0, 1.0) * last as f32).ceil() as usize;
-        self.curve_horizon[lo.min(last)..=hi.min(last)]
-            .iter()
-            .copied()
-            .reduce(f32::min)
-    }
-
-    /// Nothing can be shown: unmap the surface and stop capture, so a covered
-    /// or outputless instance costs nothing until it can draw again
-    fn hide(&mut self) {
-        if let Some(link) = &self.link {
+    /// Take view `i` off its monitor
+    fn remove_view(&mut self, i: usize) {
+        let v = self.views.remove(i);
+        if let Some(link) = &v.link {
             link.hide();
+            self.poll.remove(link.fd());
         }
-        if self.placed_on.take().is_some() {
-            self.surface.attach(None, 0, 0);
-            self.surface.commit();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.leave(v.id);
+            gpu.bound = None;
+            if let Some(vgl) = v.gl {
+                // SAFETY: a context is current, on another surface
+                unsafe { vgl.destroy(gpu) };
+            }
         }
-        self.placed_size = None;
-        if !self.audio_paused {
-            self.audio.set_active(false);
-            self.audio_paused = true;
+        if let Some(viewport) = v.viewport {
+            viewport.destroy();
         }
+        // Unmapped first, so the compositor repaints what it covered; the
+        // role object goes before its wl_surface, which SCTK's drop does
+        v.surface.attach(None, 0, 0);
+        v.surface.commit();
+        drop(v.layer);
     }
 
     /// A window's fullscreen state or outputs changed, from foreign-toplevel
@@ -1545,7 +1496,7 @@ impl AppState {
         }
     }
 
-    /// Hyprland said something that may cover or uncover a monitor
+    /// Hyprland said something that may cover or uncover a monitor.
     /// Returns false once the socket has closed, and the source must go
     pub fn on_hypr(&mut self, events: &mut std::os::unix::net::UnixStream) -> bool {
         match hypr::relevant(events, &mut self.hypr_partial) {
@@ -1601,549 +1552,87 @@ impl AppState {
         }
     }
 
-    /// Surface pixels per logical one on `info`: the monitor's own when it is
-    /// scaled up and `sharp` is on, else 1 and the compositor scales the surface
-    fn sharp_scale(&self, info: &OutputInfo) -> f64 {
-        let (Some((logical, _)), Some(mode)) = (info.logical_size, info.modes.iter().find(|m| m.current)) else { return 1.0 };
-        let scale = output_scale(mode.dimensions, logical, info.transform);
-        if self.sharp && self.viewporter.is_some() && scale > 1.0 { scale } else { 1.0 }
-    }
-
-    /// Logical pixels in the surface's own
-    fn px(&self, v: u32) -> u32 {
-        to_px(v, self.scale)
-    }
-
-    /// The surface's own pixels in logical ones
-    fn logical(&self, v: u32) -> u32 {
-        to_logical(v, self.scale)
-    }
-
-    /// Build a fresh layer surface on `output` and start drawing to it
-    ///
-    /// Moving is always a rebuild: a layer surface belongs to the output it was
-    /// created for and there is no request to move one across
-    fn place_on(
-        &mut self,
-        qh: &QueueHandle<Self>,
-        output: &wl_output::WlOutput,
-        info: &OutputInfo,
-        name: String,
-    ) {
-        let Some(logical_size) = info.logical_size else {
-            return;
-        };
-        self.scale = self.sharp_scale(info);
-        if debug_enabled() {
-            say!("placing on {name} ({}x{}, drawn at scale {:.3})", logical_size.0, logical_size.1, self.scale);
-        }
-        if self.audio_paused {
-            self.audio.set_active(true);
-            self.audio_paused = false;
-            self.clock.restart(Instant::now());
-        }
-        self.surface = self.compositor.create_surface(qh);
-        let fresh = self.layer_shell.create_layer_surface(
-            qh,
-            self.surface.clone(),
-            Layer::Bottom,
-            Some("cavawall"),
-            Some(output),
-        );
-        // Kept alive until EGL has moved off it: dropping a LayerSurface
-        // destroys its wl_surface too, and the EGL window still points there
-        let old_layer = std::mem::replace(&mut self.layer_surface, fresh);
-        // Sharp, the buffer is the monitor's own pixels and this lays it over
-        // the logical size the compositor places the surface at
-        let old_viewport = self.viewport.take();
-        if self.scale > 1.0 {
-            self.viewport = self.viewporter.as_ref().map(|v| v.get_viewport(&self.surface, qh, wayland::ViewData));
-        }
-        // Placed in logical pixels, as the compositor takes them; the
-        // surface's own follow at the end
-        self.width = logical_size.0 as u32;
-        self.height = logical_size.1 as u32;
-        // same empty input region as at startup - the surface is
-        // recreated here, so it would otherwise regain the default one
-        let input_region = Region::new(&self.compositor).ok();
-        if let Some(r) = &input_region {
-            self.layer_surface.set_input_region(Some(r.wl_region()));
-        }
-        // Only ask for the band the bars can actually reach, anchored to the
-        // bottom they grow from
-        //
-        // Hyprland damages a layer by its GEOMETRY, not by the buffer damage
-        // a client declares - verified by trying the latter first:
-        // eglSwapBuffersWithDamageKHR sent .damage_buffer(0, 377, 1920, 703)
-        // 331 times and the damage overlay still showed the whole output.
-        // Shrinking the surface moved it immediately. So surface size is the
-        // only lever a client has here
-        //
-        // max_height caps how far up a full-volume bar goes, as a fraction of
-        // the screen, so anything above it is cleared-transparent every frame
-        // and recomposited for nothing. With the default 0.65 that is the top
-        // 35% of the output
-        //
-        // The bar NDC is rescaled to match (see draw) so the bars look
-        // identical - inside a surface that IS the band, they use its full
-        // height rather than max_height of it
-        self.layer_surface.set_exclusive_zone(-1); // see note at startup
-        let requested = match self.mode {
-            Mode::Bars => {
-                let band = bar_band(&self.bars_at, self.width, self.height);
-                self.surface_origin = (band.left, band.top);
-                self.layer_surface.set_size(band.width, band.height);
-                if band.bottom_row {
-                    self.layer_surface.set_anchor(Anchor::BOTTOM);
-                } else {
-                    self.layer_surface.set_anchor(Anchor::TOP | Anchor::LEFT);
-                    self.layer_surface.set_margin(band.top as i32, 0, 0, band.left as i32);
-                }
-                (band.width, band.height)
-            }
-            // A square surface keeps NDC square and the circle round with no
-            // aspect uniform. Anchored to a corner and positioned
-            // with margins rather than left to centre itself, so offset_x/y
-            // have somewhere to apply
-            //
-            // This claims diameter^2 where the bar band claims the full width
-            // times max_height - on a 1920x1080 output a 520px circle is 270k
-            // pixels against 1.3M, so the same damage argument that shrank the
-            // band favours this even more strongly.
-            // The path is authored against the OUTPUT, so the surface can be
-            // anything as long as the shader maps output NDC into it - which
-            // PathScale/PathOffset do. A ridgeline across the upper third of a
-            // 1920x1080 output claims about 300k pixels where the whole output
-            // is 2.1M, and Hyprland recomposites by geometry
-            Mode::Curve => {
-                self.curve_output = (self.width, self.height);
-                // Both of these depend on the output's shape, because the
-                // crop does: a move to a differently proportioned monitor
-                // re-lands the whole curve rather than leaving it beside the
-                // ridge it was drawn on
-                let fit = self.fit_for(self.curve_output);
-                let aspect = self.width as f32 / self.height.max(1) as f32;
-                curve::build_into(&mut self.curve_bars, &self.curve_paths, self.bar_count, aspect, fit);
-                curve::occluder_floor_into(
-                    &mut self.curve_horizon,
-                    &mut self.horizon_scratch,
-                    &self.occluders,
-                    self.common_mask,
-                    fit,
-                );
-                self.curve_box = self.curve_bbox();
-                if let Some((left, top, w, h)) = self.curve_box {
-                    self.surface_origin = (left, top);
-                    self.layer_surface.set_size(w, h);
-                    self.layer_surface.set_anchor(Anchor::TOP | Anchor::LEFT);
-                    self.layer_surface.set_margin(top as i32, 0, 0, left as i32);
-                    (w, h)
-                } else {
-                    self.surface_origin = (0, 0);
-                    self.layer_surface.set_size(self.width, self.height);
-                    self.layer_surface.set_anchor(Anchor::TOP | Anchor::LEFT);
-                    (self.width, self.height)
-                }
-            }
-            Mode::Circle => {
-                let d = self.circle.diameter.min(self.width).min(self.height).max(1);
-                let (top, left) = self.circle.margins_for(d, self.width, self.height);
-                self.surface_origin = (left.max(0) as u32, top.max(0) as u32);
-                self.layer_surface.set_size(d, d);
-                self.layer_surface.set_anchor(Anchor::TOP | Anchor::LEFT);
-                self.layer_surface.set_margin(top, 0, 0, left);
-                (d, d)
-            }
-        };
-        self.surface.commit();
-        drop(input_region);
-        // From here on in the surface's own pixels: what is drawn, the
-        // shaders' uniforms and the curve's mapping
-        let requested = (self.px(requested.0), self.px(requested.1));
-        (self.width, self.height) = requested;
-        self.surface_origin = (self.px(self.surface_origin.0), self.px(self.surface_origin.1));
-        if self.mode == Mode::Curve {
-            self.curve_output = (self.px(self.curve_output.0), self.px(self.curve_output.1));
-            self.curve_box = self.curve_box.map(|(left, top, w, h)| (self.px(left), self.px(top), self.px(w), self.px(h)));
-        }
-        self.rebind_egl(requested);
-        if let Some(view) = old_viewport {
-            view.destroy();
-        }
-        // Role object first, then its wl_surface; SCTK's drop does both
-        drop(old_layer);
-        // A fresh surface carries no frame callback and nothing parked. The
-        // configure this commit provokes is what starts the loop, and it only
-        // draws because placed_on is set here first. Asleep, the analysis
-        // makes no frame to park on until sound comes, so it stays parked
-        self.idle = self.audio.asleep();
-        self.silent_frames = 0;
-        self.frame_pending = false;
-        self.redraw = false;
-        self.placed_on = Some(name);
-        self.placed_size = info.logical_size;
-    }
-
-    /// Point EGL at `self.surface`, which has just been replaced
-    ///
-    /// The context is unbound first: NVIDIA leaves a surface destroyed while
-    /// current in a state where the next one fails eglSwapBuffers with
-    /// EGL_BAD_SURFACE. The swap interval belongs to the surface, so a new one
-    /// is back at the driver's default of 1 - on NVIDIA that is FIFO, which
-    /// costs a second commit per frame and a vsync wait inside every swap
-    fn rebind_egl(&mut self, (w, h): (u32, u32)) {
-        let (w, h) = (w.max(1) as i32, h.max(1) as i32);
-        egl.make_current(self.egl_display, None, None, None).ok();
-        egl.destroy_surface(self.egl_display, self.egl_surface).ok();
-        self.wl_egl_surface =
-            WlEglSurface::new(self.surface.id(), w, h).unwrap_or_else(|e| fatal!("cannot create the EGL window for the new surface ({e})"));
-        // SAFETY: the window was just created for a live wl_surface and
-        // outlives the EGL surface, which is destroyed before it is replaced
-        self.egl_surface = unsafe {
-            egl.create_window_surface(
-                self.egl_display,
-                self.egl_config,
-                self.wl_egl_surface.ptr() as egl::NativeWindowType,
-                None,
-            )
-        }
-        .unwrap_or_else(|e| fatal!("cannot create the EGL surface for the new output ({e})"));
-        egl.make_current(
-            self.egl_display,
-            Some(self.egl_surface),
-            Some(self.egl_surface),
-            Some(self.egl_context),
-        )
-        .unwrap_or_else(|e| fatal!("cannot make the new surface current ({e})"));
-        if egl.swap_interval(self.egl_display, 0).is_err() && debug_enabled() {
-            say!("swap interval unchanged, frames pace on vsync too");
-        }
-    }
-
-}
-
-/// Upload every bar: one vec4 of base and unit normal, one vec4 of width,
-/// reach and occluder mask, and with paths of their own palettes, one vec4
-/// saying which palette and where along it
-///
-/// Rewritten whole, since it changes only when the output's shape does, which
-/// is a monitor change, not a frame
-///
-/// # Safety
-/// A GL context must be current and every buffer named must already exist;
-/// `palette_ssbo` is 0 when no path has a palette of its own
-unsafe fn upload_bars(bars: &[curve::Bar], path_ssbo: u32, width_ssbo: u32, (palette_ssbo, slots): (u32, &[PaletteSlot])) {
-    let packed: Vec<[f32; 4]> =
-        bars.iter().map(|b| [b.pos[0], b.pos[1], b.normal[0], b.normal[1]]).collect();
-    let geom: Vec<[f32; 4]> =
-        bars.iter().map(|b| [b.width, b.reach, f32::from(b.mask), 0.0]).collect();
-    let palettes = if palette_ssbo == 0 { Vec::new() } else { curve::bar_palettes(bars, slots) };
-    // SAFETY: the caller guarantees a current context and live buffers; each
-    // is only ever rewritten here, bound to its own binding point
-    unsafe {
-        let buffers: [(u32, usize, *const ffi::c_void, u32); 3] = [
-            (path_ssbo, size_of_val(packed.as_slice()), packed.as_ptr().cast(), 1),
-            (width_ssbo, size_of_val(geom.as_slice()), geom.as_ptr().cast(), 3),
-            (palette_ssbo, size_of_val(palettes.as_slice()), palettes.as_ptr().cast(), 4),
-        ];
-        for (buf, bytes, ptr, binding) in buffers.into_iter().filter(|b| b.0 != 0) {
-            gl::BindBuffer(gl::SHADER_STORAGE_BUFFER, buf);
-            gl::BufferData(gl::SHADER_STORAGE_BUFFER, bytes as GLsizeiptr, ptr, gl::STATIC_DRAW);
-            gl::BindBufferBase(gl::SHADER_STORAGE_BUFFER, binding, buf);
-        }
-        gl::BindBuffer(gl::SHADER_STORAGE_BUFFER, 0);
-    }
-}
-
-/// Slots in the height ring. A slot is rewritten two frames after the GPU last
-/// read it: only one frame callback is ever in flight, and a callback arrives
-/// once the compositor has presented - so after the GPU finished - that frame
-const RING_SLOTS: u32 = 3;
-
-/// The per-bar heights in a persistently mapped, coherent buffer: a frame
-/// costs a memcpy of cava's bytes, and no driver call allocates, orphans or
-/// copies anything
-struct HeightRing {
-    /// Mapped for the life of the process; write-only, never read back
-    ptr: std::ptr::NonNull<u8>,
-    frame: usize,
-    next: u32,
-}
-
-impl HeightRing {
-    /// Give the bound ARRAY_BUFFER immutable storage for every slot and map
-    /// it. None if the driver refuses the mapping
-    ///
-    /// # Safety
-    /// A GL 4.4 context must be current, with the target buffer bound to
-    /// ARRAY_BUFFER and no storage yet
-    unsafe fn map(frame_bytes: GLsizeiptr) -> Option<Self> {
-        let flags = gl::MAP_WRITE_BIT | gl::MAP_PERSISTENT_BIT | gl::MAP_COHERENT_BIT;
-        let size = frame_bytes * RING_SLOTS as GLsizeiptr;
-        // SAFETY: the caller guarantees the context and the binding
-        let ptr = unsafe {
-            gl::BufferStorage(gl::ARRAY_BUFFER, size, std::ptr::null(), flags);
-            gl::MapBufferRange(gl::ARRAY_BUFFER, 0, size, flags)
-        };
-        let ptr = std::ptr::NonNull::new(ptr.cast::<u8>())?;
-        Some(Self { ptr, frame: usize::try_from(frame_bytes).ok()?, next: 0 })
-    }
-
-    /// Copy one frame into the next slot; returns the base instance that
-    /// reads it
-    fn write(&mut self, frame: &[u8]) -> u32 {
-        let slot = self.next;
-        self.next = (slot + 1) % RING_SLOTS;
-        debug_assert_eq!(frame.len(), self.frame);
-        // SAFETY: the mapping is persistent and covers RING_SLOTS frames, so
-        // slot * frame + frame is in bounds; coherent, so no flush is needed
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                frame.as_ptr(),
-                self.ptr.as_ptr().add(slot as usize * self.frame),
-                self.frame,
-            );
-        }
-        // Heights are two bytes per bar, one per instance
-        slot * (self.frame / 2) as u32
-    }
-}
-
-/// Rasterises every occluder into one integer texture, a bit per occluder,
-/// which the curve fragment stage reads to discard what is hidden
-///
-/// Once per configure rather than once per frame: the shapes only move when
-/// the output does, so a frame costs one texel fetch per fragment and no draws
-struct MaskPass {
-    program: u32,
-    scale_location: gl::types::GLint,
-    offset_location: gl::types::GLint,
-    vao: u32,
-    vbo: u32,
-    fbo: u32,
-    /// R16UI, surface-sized, bound to texture unit 0 for the life of the process
-    texture: u32,
-}
-
-impl MaskPass {
-    /// # Safety
-    /// A GL context must be current
-    unsafe fn new(texture: u32) -> Self {
-        let program = link_program(MASK_VERTEX_SHADER_SRC, MASK_FRAGMENT_SHADER_SRC);
-        let (mut vao, mut vbo, mut fbo) = (0, 0, 0);
-        // SAFETY: the caller guarantees a current context
-        unsafe {
-            gl::GenVertexArrays(1, &raw mut vao);
-            gl::GenBuffers(1, &raw mut vbo);
-            gl::GenFramebuffers(1, &raw mut fbo);
-            gl::BindVertexArray(vao);
-            gl::BindBuffer(gl::ARRAY_BUFFER, vbo);
-            let stride = std::mem::size_of::<curve::MaskVertex>() as GLsizei;
-            gl::EnableVertexAttribArray(0);
-            gl::VertexAttribPointer(0, 2, gl::FLOAT, gl::FALSE, stride, std::ptr::null());
-            gl::EnableVertexAttribArray(1);
-            // I, not the float form: the bit has to arrive as an integer
-            gl::VertexAttribIPointer(1, 1, gl::UNSIGNED_INT, stride, std::ptr::without_provenance(std::mem::offset_of!(curve::MaskVertex, bit)));
-            Self {
-                program,
-                scale_location: gl::GetUniformLocation(program, c"PathScale".as_ptr()),
-                offset_location: gl::GetUniformLocation(program, c"PathOffset".as_ptr()),
-                vao,
-                vbo,
-                fbo,
-                texture,
-            }
-        }
-    }
-
-    /// Size the mask to the surface and fill it. Leaves the bar program, VAO
-    /// and the default framebuffer bound, as every frame expects
-    ///
-    /// # Safety
-    /// A GL context must be current, and `bar_program`/`bar_vao` must be live
-    unsafe fn rasterise(
-        &self,
-        tris: &[curve::MaskVertex],
-        (w, h): (u32, u32),
-        (scale, offset): ([f32; 2], [f32; 2]),
-        (bar_program, bar_vao): (u32, u32),
-    ) {
-        let (w, h) = (w.max(1) as GLsizei, h.max(1) as GLsizei);
-        // SAFETY: the caller guarantees a current context and live names; the
-        // texture is attached to this FBO and nothing samples it until after
-        unsafe {
-            gl::BindTexture(gl::TEXTURE_2D, self.texture);
-            gl::TexImage2D(
-                gl::TEXTURE_2D,
-                0,
-                gl::R16UI as i32,
-                w,
-                h,
-                0,
-                gl::RED_INTEGER,
-                gl::UNSIGNED_SHORT,
-                std::ptr::null(),
-            );
-            gl::BindFramebuffer(gl::FRAMEBUFFER, self.fbo);
-            gl::FramebufferTexture2D(
-                gl::FRAMEBUFFER,
-                gl::COLOR_ATTACHMENT0,
-                gl::TEXTURE_2D,
-                self.texture,
-                0,
-            );
-            if debug_enabled() {
-                let status = gl::CheckFramebufferStatus(gl::FRAMEBUFFER);
-                if status != gl::FRAMEBUFFER_COMPLETE {
-                    say!("occluder mask framebuffer incomplete: {status:#x}");
-                }
-            }
-            gl::Viewport(0, 0, w, h);
-            gl::ClearBufferuiv(gl::COLOR, 0, [0u32; 4].as_ptr());
-            gl::BindBuffer(gl::ARRAY_BUFFER, self.vbo);
-            gl::BufferData(
-                gl::ARRAY_BUFFER,
-                std::mem::size_of_val(tris) as GLsizeiptr,
-                tris.as_ptr().cast(),
-                gl::STATIC_DRAW,
-            );
-            gl::UseProgram(self.program);
-            gl::Uniform2f(self.scale_location, scale[0], scale[1]);
-            gl::Uniform2f(self.offset_location, offset[0], offset[1]);
-            gl::BindVertexArray(self.vao);
-            // XOR per bit is a parity fill; logic op replaces blending here
-            gl::Enable(gl::COLOR_LOGIC_OP);
-            gl::LogicOp(gl::XOR);
-            gl::DrawArrays(gl::TRIANGLES, 0, tris.len() as GLsizei);
-            gl::Disable(gl::COLOR_LOGIC_OP);
-            if debug_enabled() {
-                let err = gl::GetError();
-                say!(
-                    "occluder mask {w}x{h}, {} triangles, GL error {err:#x}",
-                    tris.len() / 3
-                );
-            }
-            gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
-            gl::UseProgram(bar_program);
-            gl::BindVertexArray(bar_vao);
-        }
-    }
-}
-
-impl AppState {
-    /// Present the frame, telling the compositor only what changed
-    fn present(&mut self) {
-        let mut rects = [0 as egl::Int; DAMAGE_BUCKETS * 4];
-        let len = match self.swap_damage {
-            // DamageMap buckets a bar by its x column, which only means
-            // anything when bars are a row. A circle's bar sweeps an arc whose
-            // bounding box depends on its angle, and the surface is already
-            // diameter^2 rather than a full-width band - so declare all of it
-            // and keep the per-bar arithmetic out of the frame entirely
-            Some(_) if !self.force_full_damage && self.mode == Mode::Bars => {
-                damage_rects(&self.cava_buffer, &self.prev_frame, &self.damage_map, &mut rects)
-            }
-            // Whole surface. EGL reads zero rects the same way, so an empty
-            // list can never say "nothing changed" - draw() skips that frame
-            _ => {
-                rects[..4].copy_from_slice(&[0, 0, self.width as i32, self.height as i32]);
-                4
-            }
-        };
-        self.force_full_damage = false;
-        // Swapped, not copied: the next read fills a whole frame, so the
-        // buffer that just became stale is exactly the one to read into.
-        // Two pointers instead of a memcpy
-        std::mem::swap(&mut self.cava_buffer, &mut self.prev_frame);
-
-        match self.swap_damage {
-            // SAFETY: display and surface are current and live, and `rects`
-            // holds `len` valid ints, which is `len / 4` complete rectangles
-            Some(f) => {
-                let ok = unsafe {
-                    f(
-                        self.egl_display.as_ptr(),
-                        self.egl_surface.as_ptr(),
-                        rects.as_ptr(),
-                        (len / 4) as egl::Int,
-                    )
-                };
-                if ok == egl::FALSE {
-                    fatal!("presenting a frame failed; the GL context was probably lost, restart with `cavawall start`");
-                }
-            }
-            None => {
-                // A lost context - a GPU reset, a resume - is the realistic cause
-                if let Err(e) = egl.swap_buffers(self.egl_display, self.egl_surface) {
-                    fatal!("presenting a frame failed ({e}); the GL context was probably lost, restart with `cavawall start`");
-                }
-            }
-        }
-    }
-
-    /// Render the newest cava frame. Only ever called from `maybe_draw`
-    pub fn draw(&mut self) {
-        self.redraw = false;
-        self.fresh = false;
+    /// Render view `i`'s look's newest frame. Only ever called from
+    /// `maybe_draw`
+    fn draw(&mut self, i: usize) {
+        let Self { views, looks, gpu, qh, .. } = self;
+        let v = &mut views[i];
+        let look = &looks[v.look];
+        v.redraw = false;
+        v.fresh = false;
         // Heights that move no edge a pixel draw the same picture, so there
         // is nothing to present. No commit is the saving; with no callback
         // coming, the next tick reads the next frame
-        if !self.force_full_damage && !moved_visibly(&self.cava_buffer, &self.prev_frame, self.pixel_step) {
-            self.redraw = true;
+        if !v.force_full_damage && !moved_visibly(&look.frame, &v.prev_frame, v.pixel_step) {
+            v.redraw = true;
             return;
         }
         // The compositor draws: hand over the heights, and the next frame is
         // owed at once, with no callback to wait for
-        if let Some(link) = &mut self.link {
-            link.frame(&self.cava_buffer);
-            std::mem::swap(&mut self.cava_buffer, &mut self.prev_frame);
-            self.force_full_damage = false;
-            self.redraw = true;
+        if let Some(link) = &mut v.link {
+            link.frame(&look.frame);
+            v.prev_frame.copy_from_slice(&look.frame);
+            v.force_full_damage = false;
+            v.redraw = true;
             return;
         }
-
-        // One float per bar, and that is the whole per-frame vertex payload.
-        // NDC: -1.0 bottom, +1.0 top. max_height is NOT applied here - the
-        // surface is already sized to that fraction of the screen, so a
-        // full-volume bar fills it exactly. Applying it twice made the bars
-        // max_height^2 tall, visibly short
+        let (Some(gpu), Some(vgl), Some(lgl)) = (gpu.as_mut(), v.gl.as_mut(), look.gl.as_ref()) else { return };
+        gpu.make_current(v.id, vgl.egl_surface);
+        if gpu.bound != Some(v.id) {
+            // SAFETY: a context is current on this view's surface, and both
+            // the look's objects and the view's are live
+            unsafe {
+                look.bind();
+                vgl.bind(lgl.program, &v.uniforms, (v.width, v.height));
+            }
+            gpu.bound = Some(v.id);
+        }
+        // SAFETY: as above; the ring and the buffer are this view's
         unsafe {
-            let base = if let Some(ring) = &mut self.ring {
-                ring.write(&self.cava_buffer)
+            let base = if let Some(ring) = &mut vgl.ring {
+                ring.write(&look.frame)
             } else {
-                // Respecifying the store orphans it, so the driver never
-                // waits for the GPU to finish reading the old one
-                gl::BindBuffer(gl::ARRAY_BUFFER, self.height_vbo);
-                gl::BufferData(
-                    gl::ARRAY_BUFFER,
-                    self.frame_bytes,
-                    self.cava_buffer.as_ptr().cast(),
-                    gl::DYNAMIC_DRAW,
-                );
+                // Respecifying the store orphans it, so the driver never waits
+                // for the GPU to finish reading the old one
+                gl::BindBuffer(gl::ARRAY_BUFFER, vgl.height_vbo);
+                gl::BufferData(gl::ARRAY_BUFFER, look.frame.len() as GLsizeiptr, look.frame.as_ptr().cast(), gl::DYNAMIC_DRAW);
                 0
             };
             gl::Clear(gl::COLOR_BUFFER_BIT);
-            // Every bar of every mode in one draw: four vertices per instance,
-            // each its own strip, so there is nothing to index. Occluders cut
-            // curve bars in the fragment stage against a mask rasterised once
-            // per configure, so no path needs a draw of its own. The base
-            // instance picks the ring slot; gl_InstanceID still starts at 0
-            gl::DrawArraysInstancedBaseInstance(
-                gl::TRIANGLE_STRIP,
-                0,
-                4,
-                self.bar_count as GLsizei,
-                base,
-            );
+            // Every bar in one draw: four vertices per instance, each its own
+            // strip. The base instance picks the ring slot
+            gl::DrawArraysInstancedBaseInstance(gl::TRIANGLE_STRIP, 0, 4, look.bar_count as GLsizei, base);
         }
-        // Ask for the next callback BEFORE the swap, never after. The request
-        // is double-buffered state and takes effect on the next commit, which
-        // the swap provides; requested afterwards it waits for a commit that
-        // may never come. frame-then-swap keeps exactly one callback in flight
-        self.surface.frame(&self.qh, FrameCallbackData(self.surface.clone()));
-        self.frame_pending = true;
-        self.present();
+        // Ask for the next callback BEFORE the swap: the request takes effect
+        // on the next commit, which the swap provides
+        v.surface.frame(qh, FrameCallbackData(v.surface.clone()));
+        v.frame_pending = true;
+        let mut rects = [0 as egl::Int; DAMAGE_BUCKETS * 4];
+        // DamageMap buckets a bar by its x column, which only means anything
+        // when bars are a row; a circle or a curve declares the surface
+        let len = match gpu.swap_damage {
+            Some(_) if !v.force_full_damage && look.mode == Mode::Bars => damage_rects(&look.frame, &v.prev_frame, &v.damage_map, &mut rects),
+            // EGL reads zero rects as everything, so an empty list can never
+            // say nothing changed: the check above skips that frame
+            _ => {
+                rects[..4].copy_from_slice(&[0, 0, v.width as i32, v.height as i32]);
+                4
+            }
+        };
+        v.force_full_damage = false;
+        v.prev_frame.copy_from_slice(&look.frame);
+        gpu.present(vgl.egl_surface, &rects[..len]);
     }
+}
+
+/// `path`'s wallpaper key, hashing each file once per call
+fn key_of(path: &std::path::Path, hashed: &mut Vec<(PathBuf, Option<String>)>) -> Option<String> {
+    if let Some((_, key)) = hashed.iter().find(|(p, _)| p == path) {
+        return key.clone();
+    }
+    let key = curve::content_key(path);
+    hashed.push((path.to_path_buf(), key.clone()));
+    key
 }
 
 #[cfg(test)]
