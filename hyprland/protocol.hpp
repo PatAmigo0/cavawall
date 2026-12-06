@@ -1,11 +1,13 @@
-// What cavawall sends this plugin. One setup message on a sequenced-packet
-// socket carries the shared memory, sealed against shrinking, and an eventfd;
-// everything else lives in that memory, which cavawall writes and this only reads
+// What cavawall sends this plugin, on one sequenced-packet connection per
+// monitor. A setup message carries the shared memory, sealed against
+// shrinking, and an eventfd; everything else lives in that memory, which
+// cavawall writes and this only reads. A connection from another process
+// replaces every one the last process had
 #pragma once
 #include <cstdint>
 
 namespace cava {
-    constexpr uint32_t VERSION = 3;
+    constexpr uint32_t VERSION = 4;
 
     // Offsets are bytes from the start of the shared memory
     struct SBlob {

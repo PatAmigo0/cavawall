@@ -12,7 +12,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const MSG_SETUP: u8 = b'S';
 const MSG_HIDE: u8 = b'H';
 const MSG_REFUSED: u8 = b'R';
@@ -62,7 +62,9 @@ impl Presence {
             Self::Refused(e) => format!("not answering ({e})"),
             Self::Connected { .. } => "drawing".to_owned(),
             Self::Declined(why) => format!("turned the scene down: {why}"),
-            Self::Closed if there => "closed the connection".to_owned(),
+            // A plugin older than protocol 4 keeps one connection, so a second
+            // monitor's drops the first without a word
+            Self::Closed if there => "closed the connection; one older than this cavawall does, so rebuild it and load it again".to_owned(),
             Self::Closed => "unloaded".to_owned(),
         }
     }
@@ -114,9 +116,9 @@ fn encode(value: Value) -> (u32, u32, Vec<u8>) {
 
 /// The GLSL ES 3.20 form of one of cavawall's shader sources: a version and
 /// precisions the compositor's GLES context takes. The framebuffer's row 0
-/// is the top and its pixels are the monitor's, so a vertex stage's `main`
-/// is wrapped to flip Y, and a fragment stage maps the framebuffer's pixel
-/// back onto the surface's
+/// is the top and its pixels are the monitor's, as it is seen whatever its
+/// transform, so a vertex stage's `main` is wrapped to flip Y, and a
+/// fragment stage maps the framebuffer's pixel back onto the surface's
 pub fn es_source(src: &str, defines: &str, vertex: bool) -> String {
     let rest = src.split_once('\n').map_or("", |(_, rest)| rest);
     let head = "#version 320 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp usampler2D;\n#define PLUGIN\n";
@@ -426,7 +428,7 @@ mod tests {
         assert_eq!(Presence::Absent.describe(Some(missing)), "not loaded");
         assert!(Presence::Absent.describe(Some(&here)).starts_with("loaded since"), "a socket made after startup");
         assert_eq!(Presence::Closed.describe(Some(missing)), "unloaded");
-        assert_eq!(Presence::Closed.describe(Some(&here)), "closed the connection", "still loaded, and no reason given");
+        assert!(Presence::Closed.describe(Some(&here)).starts_with("closed the connection"), "still loaded, and no reason given");
         assert_eq!(Presence::Declined("not sealed".to_owned()).describe(Some(&here)), "turned the scene down: not sealed");
         assert_eq!(Presence::Off("CAVAWALL_PLUGIN=0").describe(None), "off (CAVAWALL_PLUGIN=0)");
     }
