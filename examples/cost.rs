@@ -59,7 +59,7 @@ fn main() {
         let per = (s.rate / s.framerate) as usize;
         let audio = signal(per * 4_000);
         let mut e = Engine::new(s).unwrap();
-        let mut frame = vec![0u8; s.bars * 2];
+        let mut frame = vec![0u16; s.bars];
         let chunk = |k: usize| &audio[(k % 4_000) * per..(k % 4_000 + 1) * per];
         for k in 0..200 {
             e.frame(chunk(k), &mut frame);

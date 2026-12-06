@@ -349,13 +349,14 @@ impl Link {
         Ok(())
     }
 
-    /// One frame's heights, two bytes a bar as cava writes them
+    /// One frame's heights, a height a bar
     #[expect(clippy::cast_ptr_alignment, reason = "the mapping is page-aligned and the sequence word sits at its start")]
-    pub fn frame(&mut self, heights: &[u8]) {
+    pub fn frame(&mut self, heights: &[u16]) {
         let Some(frames) = &self.frames else { return };
-        if self.ring.is_null() || heights.len() < self.bars * 2 {
+        if self.ring.is_null() || heights.len() < self.bars {
             return;
         }
+        let heights = crate::scene::u16_bytes(&heights[..self.bars]);
         let next = self.sequence + 1;
         let slot = RING_AT + (next % u64::from(SLOTS)) as usize * self.bars * 2;
         // SAFETY: the slot and the sequence word lie inside the mapping, made

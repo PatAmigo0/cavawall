@@ -39,7 +39,7 @@ pub struct View {
     /// Raw height change that moves a bar a whole pixel here
     pub pixel_step: u16,
     /// The frame on screen, for damage and to skip one that draws the same
-    pub prev_frame: Box<[u8]>,
+    pub prev_frame: Box<[u16]>,
     /// A frame has arrived since this view last drew
     pub fresh: bool,
     /// A frame is owed: a callback arrived or a configure changed the surface
@@ -81,7 +81,7 @@ pub struct ViewGl {
 
 impl View {
     pub fn new(id: u32, output: String, look_index: usize, look: &Look, (surface, layer): (WlSurface, LayerSurface), placed_size: (i32, i32), scale: f64) -> Self {
-        let frame = vec![0u8; look.frame.len()].into_boxed_slice();
+        let frame = vec![0u16; look.frame.len()].into_boxed_slice();
         Self {
             id,
             output,
@@ -355,7 +355,7 @@ impl ViewGl {
         // the EGL surface, which is destroyed first
         let egl_surface = unsafe { egl.create_window_surface(gpu.display, gpu.config, wl_egl.ptr() as egl::NativeWindowType, None) }
             .unwrap_or_else(|e| fatal!("cannot create the EGL surface for a monitor ({e})"));
-        let frame_bytes = look.frame.len() as GLsizeiptr;
+        let frame_bytes = std::mem::size_of_val(&*look.frame) as GLsizeiptr;
         let (mut vao, mut height_vbo, mut storage, mut mask_texture) = (0, 0, [0u32; 3], 0);
         let ring;
         // SAFETY: the caller guarantees the context; every name used is made here
@@ -499,14 +499,15 @@ impl HeightRing {
 
     /// Copy one frame into the next slot; returns the base instance that
     /// reads it
-    pub fn write(&mut self, frame: &[u8]) -> u32 {
+    pub fn write(&mut self, frame: &[u16]) -> u32 {
         let slot = self.next;
         self.next = (slot + 1) % RING_SLOTS;
-        debug_assert_eq!(frame.len(), self.frame);
+        let bytes = scene::u16_bytes(frame);
+        debug_assert_eq!(bytes.len(), self.frame);
         // SAFETY: the mapping is persistent and covers RING_SLOTS frames, so
         // slot * frame + frame is in bounds; coherent, so no flush is needed
         unsafe {
-            std::ptr::copy_nonoverlapping(frame.as_ptr(), self.ptr.as_ptr().add(slot as usize * self.frame), self.frame);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.as_ptr().add(slot as usize * self.frame), self.frame);
         }
         // Heights are two bytes per bar, one per instance
         slot * (self.frame / 2) as u32

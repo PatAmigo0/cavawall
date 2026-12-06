@@ -188,10 +188,8 @@
     /// Cases are written in NDC because that is what a bar's height means on
     /// screen. A frame carries cava's raw samples, so they go back into that
     /// domain here
-    fn raw(hs: &[f32]) -> Vec<u8> {
-        hs.iter()
-            .flat_map(|ndc| (((ndc + 1.0) / BAR_NDC_SCALE) as u16).to_le_bytes())
-            .collect()
+    fn raw(hs: &[f32]) -> Vec<u16> {
+        hs.iter().map(|ndc| ((ndc + 1.0) / BAR_NDC_SCALE) as u16).collect()
     }
 
     fn rects_of(heights: &[f32], prev: &[f32], w: u32, h: u32) -> Vec<[i32; 4]> {
@@ -328,7 +326,7 @@
     /// shared predicate to the f32 threshold draw() used to apply on its own
     #[test]
     fn silence_boundary_matches_the_f32_threshold() {
-        let frame = |n: u16| n.to_le_bytes();
+        let frame = |n: u16| [n];
         let loudest_silent = SILENCE_RAW;
         assert!(is_silent(&frame(loudest_silent)));
         assert!(!is_silent(&frame(loudest_silent + 1)));
@@ -339,10 +337,10 @@
     /// One loud bar in an otherwise quiet frame keeps the visualiser awake
     #[test]
     fn a_single_loud_bar_is_not_silence() {
-        let mut frame = [0u8; 8];
-        frame[6..8].copy_from_slice(&u16::MAX.to_le_bytes());
+        let mut frame = [0u16; 4];
+        frame[3] = u16::MAX;
         assert!(!is_silent(&frame));
-        assert!(is_silent(&[0u8; 8]));
+        assert!(is_silent(&[0u16; 4]));
     }
 
     /// Full scale maps to the top of the surface and zero to the bottom, by
@@ -545,8 +543,8 @@
         assert!(left[0] > 0.0 && (left[1] - 0.5).abs() < 1e-5, "{left:?}");
     }
 
-    fn units(hs: &[u16]) -> Vec<u8> {
-        hs.iter().flat_map(|h| h.to_le_bytes()).collect()
+    fn units(hs: &[u16]) -> Vec<u16> {
+        hs.to_vec()
     }
 
     /// The step is the raw change that moves an edge one pixel, rounded so a

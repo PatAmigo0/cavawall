@@ -117,13 +117,9 @@ const SILENT_GRACE_FRAMES: u32 = 23;
 /// Is this raw cava frame silence?
 ///
 /// The one place that question is answered, per frame as it arrives, in
-/// cava's own units: deciding on raw bytes keeps f32 unpacking off the path
-fn is_silent(frame: &[u8]) -> bool {
-    frame
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .all(|s| u16::from_le_bytes(*s) <= SILENCE_RAW)
+/// cava's own units, so no height is converted to f32 on the way
+fn is_silent(frame: &[u16]) -> bool {
+    frame.iter().all(|&s| s <= SILENCE_RAW)
 }
 
 /// The bars to draw and the bars to ask cava for, from the configured count
@@ -1622,7 +1618,7 @@ impl AppState {
                 // Respecifying the store orphans it, so the driver never waits
                 // for the GPU to finish reading the old one
                 gl::BindBuffer(gl::ARRAY_BUFFER, vgl.height_vbo);
-                gl::BufferData(gl::ARRAY_BUFFER, look.frame.len() as GLsizeiptr, look.frame.as_ptr().cast(), gl::DYNAMIC_DRAW);
+                gl::BufferData(gl::ARRAY_BUFFER, std::mem::size_of_val(&*look.frame) as GLsizeiptr, look.frame.as_ptr().cast(), gl::DYNAMIC_DRAW);
                 0
             };
             gl::Clear(gl::COLOR_BUFFER_BIT);

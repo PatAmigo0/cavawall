@@ -87,8 +87,8 @@ pub struct Look {
     pub uniforms: Vec<Uniform>,
     /// The GLSL ES sources the plugin compiles, when it draws
     pub es_sources: Option<(String, String)>,
-    /// The engine's newest frame, two bytes a bar
-    pub frame: Box<[u8]>,
+    /// The engine's newest frame, a height a bar
+    pub frame: Box<[u16]>,
     pub gl: Option<LookGl>,
 }
 
@@ -377,7 +377,7 @@ impl Look {
             defines,
             uniforms,
             es_sources: None,
-            frame: vec![0u8; bar_count as usize * 2].into_boxed_slice(),
+            frame: vec![0u16; bar_count as usize].into_boxed_slice(),
             gl: None,
         })
     }

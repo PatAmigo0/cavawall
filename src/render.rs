@@ -196,14 +196,12 @@ impl DamageMap {
 /// outside these rects are bit-identical to what the compositor already holds,
 /// so telling it to keep them is true. An app rendering incrementally into an
 /// aged back buffer would need EGL_BUFFER_AGE_EXT here; this one does not
-pub(crate) fn damage_rects(frame: &[u8], prev: &[u8], map: &DamageMap, out: &mut [egl::Int]) -> usize {
+pub(crate) fn damage_rects(frame: &[u16], prev: &[u16], map: &DamageMap, out: &mut [egl::Int]) -> usize {
     // Raw samples, not NDC: the comparison and the running extremes are all
     // integer, and only the buckets' extremes are ever converted
     let mut lo = [u16::MAX; DAMAGE_BUCKETS];
     let mut hi = [u16::MIN; DAMAGE_BUCKETS];
-    let (new_s, old_s) = (frame.as_chunks::<2>().0, prev.as_chunks::<2>().0);
-    for ((n, o), &b) in new_s.iter().zip(old_s).zip(map.bucket_of.iter()) {
-        let (new, old) = (u16::from_le_bytes(*n), u16::from_le_bytes(*o));
+    for ((&new, &old), &b) in frame.iter().zip(prev).zip(map.bucket_of.iter()) {
         if new == old {
             continue;
         }
@@ -298,9 +296,7 @@ pub(crate) fn circle_extent(inner_radius: f32, size_px: u32) -> u32 {
 /// bar stays on screen until the music comes back. A single bar touching
 /// zero does not: bars at the noise floor flicker between zero and a few
 /// units on nearly every frame, and counting that drew every frame
-pub(crate) fn moved_visibly(frame: &[u8], prev: &[u8], step: u16) -> bool {
-    let (new, old) = (frame.as_chunks::<2>().0, prev.as_chunks::<2>().0);
-    new.iter().zip(old).any(|(n, o)| u16::from_le_bytes(*n).abs_diff(u16::from_le_bytes(*o)) >= step)
-        || (new.iter().all(|n| *n == [0, 0]) && old.iter().any(|o| *o != [0, 0]))
+pub(crate) fn moved_visibly(frame: &[u16], prev: &[u16], step: u16) -> bool {
+    frame.iter().zip(prev).any(|(n, o)| n.abs_diff(*o) >= step) || (frame.iter().all(|n| *n == 0) && prev.iter().any(|o| *o != 0))
 }
 

@@ -53,7 +53,7 @@ pub struct Audio {
     /// One analysis per bar count asked for, each with its whole frame; the
     /// bars drawn are the frame's start. All run at one rate, so the samples
     /// one takes are the samples every one takes
-    engines: Vec<(Engine, Box<[u8]>)>,
+    engines: Vec<(Engine, Box<[u16]>)>,
     /// The owner wants sound: false while nothing is shown
     active: bool,
     /// Capture is running: while active and awake, and asleep only while
@@ -90,7 +90,7 @@ impl Audio {
             .iter()
             .map(|s| {
                 let engine = Engine::new(*s).map_err(|e| format!("cannot start the analysis: {e}"))?;
-                let frame = vec![0u8; engine.bars() * 2].into_boxed_slice();
+                let frame = vec![0u16; engine.bars()].into_boxed_slice();
                 Ok((engine, frame))
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -181,8 +181,8 @@ impl Audio {
         Ok(true)
     }
 
-    /// Engine `i`'s newest frame, two bytes a bar
-    pub fn frame(&self, i: usize) -> &[u8] {
+    /// Engine `i`'s newest frame, a height a bar
+    pub fn frame(&self, i: usize) -> &[u16] {
         &self.engines[i].1
     }
 
@@ -286,7 +286,7 @@ mod tests {
             audio.dispatch().unwrap();
             assert_eq!(audio.tick(), Ok(true));
         }
-        assert_eq!((audio.frame(0).len(), audio.frame(1).len()), (16, 40));
+        assert_eq!((audio.frame(0).len(), audio.frame(1).len()), (8, 20));
         assert!(audio.frame(0).iter().any(|b| *b != 0) && audio.frame(1).iter().any(|b| *b != 0), "both hear it");
     }
 

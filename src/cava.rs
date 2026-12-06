@@ -865,9 +865,9 @@ impl Engine {
         self.asleep()
     }
 
-    /// One frame of cava's raw 16-bit output into `frame`, two bytes a bar,
-    /// little endian, from the frames `take` chose
-    pub fn frame(&mut self, samples: &[[i16; 2]], frame: &mut [u8]) {
+    /// One frame of cava's raw 16-bit output into `frame`, a height a bar,
+    /// from the frames `take` chose
+    pub fn frame(&mut self, samples: &[[i16; 2]], frame: &mut [u16]) {
         self.plan.execute(samples, &mut self.out);
         let n = self.left.len();
         for (i, v) in self.out.iter().enumerate() {
@@ -889,8 +889,8 @@ impl Engine {
             }
         }
         // Sliced once, so a short `frame` fails here and the loops carry no checks
-        let cells = &mut frame.as_chunks_mut::<2>().0[..self.settings.bars];
-        let cell = |v: f32| ((v as i32).clamp(0, 65_535) as u16).to_le_bytes();
+        let cells = &mut frame[..self.settings.bars];
+        let cell = |v: f32| (v as i32).clamp(0, 65_535) as u16;
         match self.settings.layout {
             Layout::Stereo => {
                 let (l, r) = cells.split_at_mut(self.left.len());
@@ -1149,13 +1149,13 @@ mod tests {
         let mut alone = Engine::new(Settings { bars: 16, layout: Layout::Left, ..base }).unwrap();
         let mut both = Engine::new(Settings { bars: 32, layout: Layout::Stereo, ..base }).unwrap();
         assert_eq!(alone.plan.used, [true, false]);
-        let (mut a, mut b) = (vec![0u8; 32], vec![0u8; 64]);
+        let (mut a, mut b) = (vec![0u16; 16], vec![0u16; 32]);
         for k in 0..120 {
             let samples = stimulus(800, k * 800);
             alone.frame(&samples, &mut a);
             both.frame(&samples, &mut b);
             for i in 0..16 {
-                assert_eq!(a[i * 2..i * 2 + 2], b[(15 - i) * 2..(15 - i) * 2 + 2], "frame {k}, bar {i}");
+                assert_eq!(a[i], b[15 - i], "frame {k}, bar {i}");
             }
         }
     }
@@ -1165,7 +1165,7 @@ mod tests {
     #[test]
     fn silence_falls_then_settles() {
         let mut e = Engine::new(Settings { bars: 16, ..Settings::default() }).unwrap();
-        let mut frame = vec![0u8; 32];
+        let mut frame = vec![0u16; 16];
         let loud = stimulus(24_000, 0);
         for chunk in loud.chunks(800) {
             e.frame(chunk, &mut frame);
@@ -1244,7 +1244,7 @@ mod tests {
             .collect();
         for bars in [12, 87, 200] {
             let mut e = Engine::new(Settings { rate: 48_000, framerate: 45, bars, layout: Layout::Average, autosens: false, ..Settings::default() }).unwrap();
-            let mut frame = vec![0u8; bars * 2];
+            let mut frame = vec![0u16; bars];
             for chunk in samples.chunks(1066).take(64) {
                 e.frame(chunk, &mut frame);
             }
@@ -1288,20 +1288,21 @@ mod tests {
     fn frames_against_cava(precise: bool, tolerance: u16) {
         for (name, settings, golden) in reference::CASES {
             let mut e = Engine::new(Settings { precise, ..*settings }).unwrap();
-            let mut frame = vec![0u8; settings.bars * 2];
+            let mut frame = vec![0u16; settings.bars];
+            // cava writes each height as two bytes, little endian
+            let golden: Vec<u16> = golden.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
             let frames = golden.len() / frame.len();
             let (mut worst, mut off) = (0u16, 0usize);
             for k in 0..frames {
                 let samples = stimulus(reference::CHUNK, k * reference::CHUNK);
                 e.frame(&samples, &mut frame);
                 let want = &golden[k * frame.len()..(k + 1) * frame.len()];
-                for (got, want) in frame.as_chunks::<2>().0.iter().zip(want.as_chunks::<2>().0) {
-                    let (got, want) = (u16::from_le_bytes(*got), u16::from_le_bytes(*want));
+                for (&got, &want) in frame.iter().zip(want) {
                     worst = worst.max(got.abs_diff(want));
                     off += usize::from(got != want);
                 }
             }
-            eprintln!("{name}, {}: {off} of {} bars differ, by at most {worst}", if precise { "f64" } else { "f32" }, golden.len() / 2);
+            eprintln!("{name}, {}: {off} of {} bars differ, by at most {worst}", if precise { "f64" } else { "f32" }, golden.len());
             assert!(worst <= tolerance, "{name}: a bar off by {worst} of 65535");
         }
     }
