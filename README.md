@@ -95,12 +95,16 @@ Caelestia's, pywal's, or any JSON file a theme tool writes. The wallpaper is
 followed the same way - from Caelestia, swww, waypaper, a file, or a command
 of your own - so each wallpaper gets its own figure whatever sets it.
 
-### Copabilities
+### Capabilities
 
+- **Every monitor from one process** (`outputs = "all"`): one capture, an
+  analysis per bar count and a surface per monitor, each with its own
+  wallpaper's settings or all the same; `skip_outputs` leaves one out
 - **Steps aside for fullscreen windows** (`on_fullscreen`): moves to a free
-  monitor, or unmaps and stops capture until one is free. Hyprland through its
-  IPC; Sway, river, niri, labwc and Wayfire through foreign-toplevel. Off by
-  default, and off costs nothing
+  monitor, or unmaps and stops capture until one is free; on every monitor,
+  only the covered one hides. Hyprland through its IPC; Sway, river, niri,
+  labwc and Wayfire through foreign-toplevel. Off by default, and off costs
+  nothing
 - **Notifications** for errors and crashes - optionally starts and stops -
   through your notification daemon, Hyprland, or a command
 - **A log and a reason for every exit**: `cavawall log` shows what happened
@@ -286,6 +290,9 @@ per-wallpaper settings to `wallpapers/<key>.toml` beside it. The annotated
 | `general.mode` | `bars`, `circle` or `curve` |
 | `general.framerate` | frames per second |
 | `general.preferred_output` | monitor name; omit to prefer an external monitor over the laptop panel |
+| `general.outputs` | `all` draws on every monitor from one process; omit for one |
+| `general.skip_outputs` | monitors `all` leaves out, by name |
+| `general.output_settings` | with `all`: `wallpaper` (default) gives each monitor its wallpaper's settings, `same` gives every one the first's |
 | `general.gl_driver` | `nvidia` or `mesa`: load only that EGL driver; on NVIDIA this skips Mesa and its LLVM, a quarter of cavawall's memory |
 | `general.on_fullscreen` | `move` off a monitor a fullscreen window covers, `pause`, or `ignore` (default); Hyprland, or any compositor with foreign-toplevel |
 | `general.channels`, `general.mono_option` | `mono` for one sweep across every bar; stereo mirrors the halves |

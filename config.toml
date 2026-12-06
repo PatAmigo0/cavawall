@@ -32,10 +32,21 @@ background_color = { hex = "#000000", alpha = 0.0 }
 # A name that matches nothing connected draws nothing at all, deliberately,
 # rather than falling back to some other monitor.
 # preferred_output = ""
+# "all" draws on every monitor from this one process: one capture, an
+# analysis per bar count, a surface per monitor. CAVAWALL_OUTPUT still pins
+# one, and preferred_output is not read
+# outputs = "all"
+# Monitors "all" leaves out, by name
+# skip_outputs = ["HDMI-A-1"]
+# With every monitor: "wallpaper" (the default) gives each monitor the
+# settings of the wallpaper it shows, so swww or waypaper wallpapers set per
+# monitor each get their own figure; "same" gives every monitor the first's
+# output_settings = "wallpaper"
 # While a fullscreen window covers the monitor: "move" to a free one (pausing
 # when none is left), "pause" in place, or "ignore" (the default). Paused means
-# the surface unmapped and capture stopped. Hyprland through its IPC; Sway,
-# river, niri, labwc and Wayfire through the foreign-toplevel protocol
+# the surface unmapped and capture stopped; with every monitor drawn, both
+# hide only the covered one. Hyprland through its IPC; Sway, river, niri,
+# labwc and Wayfire through the foreign-toplevel protocol
 # on_fullscreen = "move"
 # Load only this EGL driver, for the GPU the compositor renders on: "nvidia"
 # or "mesa". Unset, every installed driver is loaded to find the one that

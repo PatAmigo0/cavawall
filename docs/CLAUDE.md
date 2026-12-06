@@ -126,16 +126,20 @@ the frame clock's deadline.
   each would be a wakeup. The socket wakes the loop only while
   `wants_compositor()` holds, which is when no frames are coming or a made
   frame waits on its callback.
-- **An output that shows nothing pauses capture.** Two seconds of frames
-  with the last drawn one's callback still out (the output off, the session
-  locked) stop capture and the analysis (`stall()`); the callback, when it
-  comes, starts them again. Drawing waits on that callback anyway.
+- **Capture runs while some view can show it** (`sync_capture()`). A view
+  whose monitor is off is `dark`: the compositor's wlr power mode says so for
+  a surface, `MSG_MONITOR` for the plugin, and a dark view draws nothing.
+  Two seconds of frames with every view's callback still out (the session
+  locked) stop capture too (`stall()`); a callback, when one comes, starts it
+  again. A compositor may keep answering callbacks with an output off, as a
+  nested Hyprland's headless outputs do, so the power mode is what counts.
 - **The read guard goes first.** After a wait, the prepared read is made or
   dropped before anything else touches the connection. A swap waits for every
   reader, and this one would never come back.
-- **A frame is drawn when both halves are in**: a frame callback has arrived
-  (`redraw`) and the analysis has made a frame since the last draw (`fresh`).
-  Whichever arrives second calls `draw()`, through `maybe_draw()`.
+- **A view's frame is drawn when both halves are in**: its frame callback
+  has arrived (`redraw`) and the analysis has made a frame since it last
+  drew (`fresh`). Whichever arrives second calls `draw()`, through
+  `maybe_draw()`.
 - **Never draw inside Wayland dispatch.** A swap reads the Wayland socket and
   queues the next callback, so drawing in the frame handler kept dispatch
   busy for as long as audio played and starved every other source - the
@@ -144,14 +148,14 @@ the frame clock's deadline.
 - **Parking** is decided per frame in `frames_arrived()`, against the one
   threshold in `is_silent()`: after 23 silent frames nothing is drawn or
   committed, and a loud frame unparks.
-- **One callback in flight.** `frame_pending` guards it; `place_on` resets it,
-  since a new surface carries none.
+- **One callback in flight per view.** `frame_pending` guards it; a new
+  view starts without one.
 
 ## Hot path
 
-- **No allocation.** `cava_buffer` and `prev_frame` are `Box<[u8]>` sized
-  once from the bar count; the analysis and the capture queue allocate only
-  at startup.
+- **No allocation.** A look's `frame` and a view's `prev_frame` are
+  `Box<[u8]>` sized once from the bar count; the analysis and the capture
+  queue allocate only at startup.
 - **The analysis is cava's.** `scripts/cava-reference.c` builds what cava
   itself makes of a test signal. `frames_match_cavas` holds the `precise`
   path (`Fft`: f64, the bass FFT on every frame) to it bit for bit, and
@@ -165,18 +169,18 @@ the frame clock's deadline.
 - **The swap is most of a frame.** On i915 the submission inside
   `eglSwapBuffers` costs 150-190 µs of kernel time a frame, against 12-25 µs
   for the analysis: a frame not drawn is the saving that counts.
-- **Per frame: a 46-byte memcpy into the persistent height ring, one clear,
-  one instanced draw, one swap.** The ring is `glBufferStorage` + a coherent
+- **Per frame and view: a memcpy of the heights into the view's persistent
+  ring, one clear, one instanced draw, one swap.** The ring is `glBufferStorage` + a coherent
   persistent map (GL 4.4); the base instance picks the slot. A frame that
   moves no bar a whole pixel is skipped entirely - no commit. The pixel is
   the longest bar's (`curve_extent`, `circle_extent`), not the surface's.
-- **GL state is set once** - program, VAO, blend, textures on units 0 and 1.
-  Only `MaskPass::rasterise` binds anything else, and it hands the bar program
-  and VAO back.
-- **Every mode is one draw call.** Curve occluders are rasterised once per
-  configure into an R16UI mask (a bit per occluder, XOR parity fill), and the
-  curve fragment stage discards against each bar's mask. There is no stencil
-  buffer in the EGL config at all.
+- **GL state is bound when the view drawing changes** (`Gpu::bound`), and
+  anything else that binds clears it. With one monitor it is bound once.
+- **Every mode is one draw call.** Curve occluders are filled on the CPU once
+  per configure (`curve::occluder_mask_into`, a parity scanline fill at texel
+  centres) into an R16UI mask, a bit per occluder, and the curve fragment
+  stage discards against each bar's mask. There is no stencil buffer in the
+  EGL config at all.
 - **Optional features are compile-time variants.** `radius` and `reveal` are
   `#define`d into the shaders at startup only when used, so a config without
   them runs exactly the shaders it always did. The finishes are the same:
@@ -191,9 +195,9 @@ the frame clock's deadline.
   has just compiled the shaders keeps its compiler in memory for good (46 MB
   of heap and 14 MB mapped on NVIDIA), and a fresh image loads them from the
   driver's cache instead. `CAVAWALL_WARM` makes it once only.
-- The never-presented draw at startup is what makes that work: NVIDIA
-  compiles again at a program's first draw, for the state it draws under,
-  and the mask program gets one too.
+- The never-presented draw at startup (`warm_up`) is what makes that work:
+  NVIDIA compiles again at a program's first draw, for the state it draws
+  under, so each look's program gets one.
 - `glReleaseShaderCompiler` follows that draw: Mesa frees its GLSL built-ins
   there, 5.7 MB of heap. Nothing compiles later; a shader that did would
   still build, with the built-ins loaded again.
@@ -209,11 +213,12 @@ the frame clock's deadline.
   its geometry on any commit, buffer attached or not.
 - The bar count is **startup-only**: it sizes the analysis and the instance
   buffers. Changing it re-execs (`reexec()`).
-- The swap interval is set on **every** new EGL surface (`rebind_egl`): it
+- The swap interval is set on **every** new EGL surface (`Gpu::adopt`): it
   belongs to the surface, and a new one is back at 1, which on NVIDIA means
   FIFO - a second commit per frame and a vsync wait inside every swap.
-- `place_on` keeps the old `LayerSurface` alive until EGL has moved: dropping
-  one destroys its `wl_surface` too, and the EGL window still points there.
+- A view's EGL surface is destroyed only after the context has left it
+  (`Gpu::leave`, onto the bootstrap surface): NVIDIA leaves a surface
+  destroyed while current poisoning the next one.
 - Configure only resizes the `wl_egl_window` and marks a redraw. Hyprland
   sends a new surface two configures back to back, and drawing on the first
   commits a frame at a size the second makes stale.
@@ -223,18 +228,40 @@ the frame clock's deadline.
 
 ## Pixels and scale
 
-**After `place_on`, every size is the surface's own pixels**: `width`,
-`height`, `surface_origin`, `curve_output`, `curve_box` and the uniforms
-built from them. Sharp on a scaled monitor, those are the monitor's pixels.
-Only what the compositor is told stays logical: the layer-shell size and
-margins, the viewport destination and the plugin's region (`logical()`).
-Placement is computed in logical pixels and converted once at the end of
-`place_on` (`px()`), so a margin lands where Hyprland puts it.
+**After `View::lay_out`, every size is the surface's own pixels**:
+`width`, `height`, `surface_origin`, `curve_output`, `curve_box` and the
+uniforms built from them. Sharp on a scaled monitor, those are the
+monitor's pixels. Only what the compositor is told stays logical: the
+layer-shell size and margins, the viewport destination and the plugin's
+region (`logical()`). Placement is computed in logical pixels and converted
+once at the end of `lay_out` (`px()`), so a margin lands where Hyprland
+puts it.
+
+## Looks and views
+
+**A look is one set of settings resolved against one wallpaper, a view one
+monitor** (`src/look.rs`, `src/view.rs`). Looks are made at startup and never
+later: one, or with `outputs = "all"` and `output_settings = "wallpaper"` one
+per wallpaper any monitor shows (`wallpaper::shown()`). A monitor showing a
+wallpaper startup made no look for re-execs, as a wallpaper change with
+settings does. One capture feeds one `cava::Engine` per bar count, all at the
+highest frame rate any look asks for. A view owns its layer surface, EGL
+surface, vertex array and height ring, curve buffers and mask, damage map,
+`prev_frame` and frame flags; `retarget()` makes the views match what
+`targets()` wants, and a moved or resized output rebuilds its view.
+
+**What the shaders read is described on the CPU first** (`src/scene.rs`):
+`Look::uniforms` and `gradient`, `View::uniforms`, `curve_buffers` and
+`mask()`. GL uploads that and the plugin's setup carries it; nothing reads
+GL state back.
 
 ## The Hyprland plugin
 
 **`hyprland/` draws the bars inside Hyprland's frame when it is loaded, and
-cavawall then presents nothing** (`src/plugin.rs`, `hyprland/README.md`).
+cavawall then loads no GPU driver**: no `Gpu` is made, each view connects
+once, and when the plugin leaves or refuses, the image re-execs with
+`CAVAWALL_PLUGIN_LEFT` and draws on its surfaces (`src/plugin.rs`,
+`hyprland/README.md`).
 Every shader must compile as GLSL ES 3.20 too: `plugin::es_source` swaps
 the version, wraps a vertex `main` to flip Y and maps `SURFACE_PX` (never
 read `gl_FragCoord` directly). After touching a shader or the scene, test
@@ -257,9 +284,11 @@ the nested compositor by its own PID, never by name.
   default.
 - **Monitors come and go, turn, and go dark**: `hyprctl -i <sig> output
   create headless` and `output remove <name>` test hotplug nested; a Lua
-  rule with `transform = 1` tests a rotated monitor, which the plugin
-  refuses; `hyprctl -i <sig> dispatch 'hl.dsp.dpms("off")'` darkens one,
-  which pauses capture until it is on again.
+  rule with `transform = 1` tests a rotated monitor, which the plugin draws
+  as any other, since Hyprland's pass framebuffer is the monitor as it is
+  seen; `hyprctl -i <sig> dispatch 'hl.dsp.dpms("off")'` darkens them all,
+  which pauses capture until they are on again. A fullscreen window comes
+  from a Lua window rule with `fullscreen = true` matching a client's class.
 
 ## The surface's alpha
 
@@ -280,7 +309,7 @@ make -C hyprland lint                  # after touching the plugin; must be sile
 ```
 
 Tests cover what the GPU cannot: placement maths, damage rects, the occluder
-resolution and triangulation, the QOI decoder, the reveal map. Changes to the
+resolution and mask, the QOI decoder, the reveal map. Changes to the
 GL or placement paths still need a real run through `scripts/test-instance.sh`
 and a `grim` of the result.
 
