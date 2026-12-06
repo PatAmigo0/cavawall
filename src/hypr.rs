@@ -146,6 +146,16 @@ struct Client<'a> {
     fullscreen: i64,
     #[serde(borrow)]
     workspace: Option<Workspace<'a>>,
+    /// An unmapped window, or one hidden in a group, shows nothing. A
+    /// Hyprland too old to say counts every window as shown
+    #[serde(default = "shown")]
+    mapped: bool,
+    #[serde(default)]
+    hidden: bool,
+}
+
+const fn shown() -> bool {
+    true
 }
 
 fn named<'w>(w: Option<&'w Workspace<'_>>) -> Option<&'w str> {
@@ -159,7 +169,11 @@ pub fn parse_covered(raw: &[u8]) -> Option<BTreeSet<String>> {
     let monitors: Vec<Monitor<'_>> = serde::Deserialize::deserialize(&mut docs).ok()?;
     let clients: Vec<Client<'_>> = serde::Deserialize::deserialize(&mut docs).ok()?;
 
-    let fullscreen_ws: Vec<&str> = clients.iter().filter(|c| c.fullscreen != 0).filter_map(|c| named(c.workspace.as_ref())).collect();
+    let fullscreen_ws: Vec<&str> = clients
+        .iter()
+        .filter(|c| c.fullscreen != 0 && c.mapped && !c.hidden)
+        .filter_map(|c| named(c.workspace.as_ref()))
+        .collect();
     let mut out = BTreeSet::new();
     for m in &monitors {
         let visible = [named(m.active_workspace.as_ref()), named(m.special_workspace.as_ref())];
@@ -200,6 +214,13 @@ mod tests {
                          {"fullscreen":1,"workspace":{"address":"5","id":5,"type":"normal","name":"5"}},
                          {"fullscreen":0,"workspace":{"address":"2","id":2,"type":"normal","name":"2"}}]"#;
         assert_eq!(covered(hidden), Some(BTreeSet::new()));
+    }
+
+    #[test]
+    fn an_unmapped_or_hidden_fullscreen_window_covers_nothing() {
+        let ghosts = r#"[{"fullscreen":2,"mapped":false,"hidden":false,"workspace":{"address":"2","id":2,"type":"normal","name":"2"}},
+                         {"fullscreen":2,"mapped":true,"hidden":true,"workspace":{"address":"2","id":2,"type":"normal","name":"2"}}]"#;
+        assert_eq!(covered(ghosts), Some(BTreeSet::new()));
     }
 
     #[test]
