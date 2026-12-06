@@ -464,7 +464,7 @@ namespace {
 
     // Hyprland's GL state as found, put back when this goes out of scope
     struct SSavedState {
-        GLint     program = 0, vao = 0, array = 0, unit = 0;
+        GLint     program = 0, vao = 0, array = 0, unit = 0, storage = 0;
         GLint     blendFunc[4] = {}, viewport[4] = {}, scissor[4] = {};
         GLboolean blend, scissored, culled, depth;
 
@@ -473,6 +473,7 @@ namespace {
             glGetIntegerv(GL_CURRENT_PROGRAM, &program);
             glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
             glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &array);
+            glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &storage);
             glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
             glGetIntegerv(GL_BLEND_SRC_RGB, &blendFunc[0]);
             glGetIntegerv(GL_BLEND_DST_RGB, &blendFunc[1]);
@@ -489,6 +490,8 @@ namespace {
             glUseProgram(program);
             glBindVertexArray(vao);
             glBindBuffer(GL_ARRAY_BUFFER, array);
+            // After the indexed bindings drawBars puts back, which move it too
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, storage);
             glActiveTexture(unit);
             glBlendFuncSeparate(blendFunc[0], blendFunc[1], blendFunc[2], blendFunc[3]);
             const auto cap = [](GLenum what, GLboolean on) { on ? glEnable(what) : glDisable(what); };
@@ -583,8 +586,19 @@ namespace {
         glBindVertexArray(c.vao);
         glBindBuffer(GL_ARRAY_BUFFER, c.heights);
         upload(c, newest);
-        for (size_t i = 0; i < c.buffers.size(); i++)
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, c.bufferDescs[i].binding, c.buffers[i]);
+        // Each storage binding as found, a range included, to hand back
+        struct SBinding {
+            GLint     buffer = 0;
+            GLint64   start = 0, size = 0;
+        };
+        std::array<SBinding, MAX_BUFFERS> prevStorage = {};
+        for (size_t i = 0; i < c.buffers.size(); i++) {
+            const GLuint at = c.bufferDescs[i].binding;
+            glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, at, &prevStorage[i].buffer);
+            glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, at, &prevStorage[i].start);
+            glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, at, &prevStorage[i].size);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, at, c.buffers[i]);
+        }
         std::array<GLint, MAX_TEXTURES> prevTex = {};
         for (size_t i = 0; i < c.textures.size(); i++) {
             glActiveTexture(GL_TEXTURE0 + c.textureDescs[i].unit);
@@ -596,10 +610,17 @@ namespace {
             glScissor(r[0], r[1], r[2], r[3]);
             glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, s.heights.bars);
         }
-        // Backwards, so a unit named twice gets back what it had first
+        // Backwards, so a unit or binding named twice gets back what it had first
         for (size_t i = c.textures.size(); i-- > 0;) {
             glActiveTexture(GL_TEXTURE0 + c.textureDescs[i].unit);
             glBindTexture(GL_TEXTURE_2D, prevTex[i]);
+        }
+        for (size_t i = c.buffers.size(); i-- > 0;) {
+            const auto& b = prevStorage[i];
+            if (b.size > 0)
+                glBindBufferRange(GL_SHADER_STORAGE_BUFFER, c.bufferDescs[i].binding, b.buffer, b.start, b.size);
+            else
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, c.bufferDescs[i].binding, b.buffer);
         }
     }
 
@@ -661,6 +682,19 @@ namespace {
                     tellPower(*c);
             });
         tellPower(c);
+    }
+
+    // One cavawall at a time, with a connection per monitor: `c`'s setup has
+    // checked out, so it replaces every connection of another process and an
+    // older one of its own on the same monitor. A connection that never sends
+    // a usable setup replaces nothing
+    void replaceOthers(const SClient& c) {
+        std::vector<SClient*> old;
+        for (const auto& o : g_clients)
+            if (o.get() != &c && (o->pid != c.pid || o->monitor == c.monitor))
+                old.push_back(o.get());
+        for (auto* o : old)
+            disconnect(*o);
     }
 
     void onSetup(SClient& c, const uint8_t* msg, size_t len, const std::vector<int>& fds) {
@@ -738,6 +772,7 @@ namespace {
         c.framesSource = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, c.frames, WL_EVENT_READABLE, onFrame, &c);
         watchPower(c);
         damage(c);
+        replaceOthers(c);
     }
 
     int onClient(int fd, uint32_t mask, void* data) {
@@ -797,17 +832,10 @@ namespace {
         const int socket = accept4(fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (socket < 0)
             return 0;
+        // Who connected; what it replaces waits for a setup that checks out
         ucred     cred = {};
         socklen_t len  = sizeof cred;
         getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &cred, &len);
-        // One cavawall at a time, with a connection per monitor: one from
-        // another process replaces all of the old one's
-        std::vector<SClient*> old;
-        for (const auto& c : g_clients)
-            if (c->pid != cred.pid)
-                old.push_back(c.get());
-        for (auto* c : old)
-            disconnect(*c);
         auto& c        = *g_clients.emplace_back(std::make_unique<SClient>());
         c.id           = g_nextId++;
         c.pid          = cred.pid;
