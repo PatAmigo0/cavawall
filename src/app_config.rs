@@ -238,12 +238,7 @@ impl WallpaperConfig {
         } else {
             doc.remove("disabled");
         }
-        let write = |body: String| {
-            path.parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|()| std::fs::write(&path, body))
-                .map_err(|e| format!("{}: {e}", path.display()))
-        };
+        let write = |body: String| replace_file(&path, body.as_bytes()).map_err(|e| format!("{}: {e}", path.display()));
         if doc.is_empty() {
             return match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", path.display())),
@@ -274,8 +269,30 @@ impl WallpaperConfig {
         if let Some(paths) = doc.get_mut("curve").and_then(|c| c.get_mut("path")).and_then(toml_edit::Item::as_array_of_tables_mut) {
             paths.iter_mut().for_each(inline_palettes);
         }
-        std::fs::write(path, Self::HEADER.to_owned() + &doc.to_string())
+        replace_file(&path, (Self::HEADER.to_owned() + &doc.to_string()).as_bytes())
     }
+}
+
+/// Replace `path` whole: written beside it and renamed over, so a reader sees
+/// the old file or the new one, never half of one. Through a symlink to the
+/// file it names, which a rename over the link would turn into a copy
+///
+/// # Errors
+/// The directory cannot be made, or the write or the rename failed
+pub fn replace_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let (Some(dir), Some(name)) = (real.parent(), real.file_name()) else {
+        return Err(std::io::Error::other(format!("{} names no file", path.display())));
+    };
+    std::fs::create_dir_all(dir)?;
+    // Unique to the writer, so two writing at once never share a temp file
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.{}.{n}.tmp", name.to_string_lossy(), std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, &real).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// A palette as one line, `colors = [{ hex = .., alpha = .. }, ..]`, where
@@ -1417,6 +1434,25 @@ mod tests {
         assert!(c["short"].is_drawable());
         assert!(!c["empty"].is_drawable());
         assert_eq!(c["empty"].counts(), (0, false));
+    }
+
+    /// Through a stow link to the file it names: the link stays a link, the
+    /// file it points at changes, and no temp file is left beside either
+    #[test]
+    fn a_file_is_replaced_whole_through_its_link() {
+        let dir = std::env::temp_dir().join(format!("cavawall-replace-{}", std::process::id()));
+        let (real, link) = (dir.join("real").join("config.toml"), dir.join("config.toml"));
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "old").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        replace_file(&link, b"new").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "still a link");
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        let strays = |d: &std::path::Path| std::fs::read_dir(d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).count();
+        assert_eq!(strays(&dir) + strays(real.parent().unwrap()), 0, "no temp file left");
+        replace_file(&dir.join("fresh").join("new.toml"), b"made").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("fresh/new.toml")).unwrap(), "made", "a file not there yet, and its directory");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

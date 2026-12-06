@@ -114,14 +114,22 @@ struct Req {
 }
 
 fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Req> {
+    // The request line and headers together; past this a client is not the page
+    const HEAD: u64 = 64 << 10;
+    let mut left = HEAD;
+    let mut line_of = |into: &mut String| -> Option<usize> {
+        let n = reader.by_ref().take(left).read_line(into).ok()?;
+        left = left.checked_sub(n as u64).filter(|l| *l > 0)?;
+        Some(n)
+    };
     let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
+    line_of(&mut line)?;
     let mut parts = line.split_whitespace();
     let (method, path) = (parts.next()?.to_owned(), parts.next()?.to_owned());
     let (mut len, mut host, mut origin) = (0usize, None, None);
     loop {
         let mut h = String::new();
-        if reader.read_line(&mut h).ok()? == 0 || h.trim().is_empty() {
+        if line_of(&mut h)? == 0 || h.trim().is_empty() {
             break;
         }
         let Some((name, value)) = h.split_once(':') else { continue };
@@ -148,6 +156,10 @@ fn handle(stream: TcpStream, server: &RwLock<Site>) {
     let Ok(read_half) = stream.try_clone() else { return };
     let mut out = stream;
     let Some(req) = read_request(&mut BufReader::new(read_half)) else { return };
+    // Every POST writes a file, some read it first: one at a time, so two
+    // saves at once cannot lose either's change
+    static WRITES: Mutex<()> = Mutex::new(());
+    let _writing = (req.method == "POST").then(|| WRITES.lock().unwrap_or_else(PoisonError::into_inner));
 
     // Only this page may talk to this server. The Host check stops DNS
     // rebinding; the Origin check stops another site POSTing a config
@@ -216,10 +228,7 @@ fn handle(stream: TcpStream, server: &RwLock<Site>) {
             } else if cavawall::qoi::decode(&req.body).is_none() {
                 Err("not a readable QOI image".to_owned())
             } else {
-                path.parent()
-                    .map_or(Ok(()), std::fs::create_dir_all)
-                    .and_then(|()| std::fs::write(&path, &req.body))
-                    .map_err(|e| e.to_string())
+                app_config::replace_file(&path, &req.body).map_err(|e| e.to_string())
             };
             let body = match result {
                 Ok(()) => serde_json::json!({ "ok": true }),
@@ -359,7 +368,7 @@ fn keep_reveal_source(wallpaper: &Path, bytes: &[u8]) -> Result<PathBuf, String>
         std::fs::remove_file(&old).map_err(|e| format!("{}: {e}", old.display()))?;
     }
     let path = dir.join(stem).with_extension(ext);
-    std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    app_config::replace_file(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     println!("cavawall-tune: x-ray picture {}", path.display());
     Ok(path)
 }
@@ -544,11 +553,7 @@ fn edit_global(body: &[u8]) -> Result<String, String> {
     }
     let new = doc.to_string();
     toml::from_str::<Config>(&new).map_err(|e| format!("the result would not load: {e}"))?;
-    let dir = real.parent().ok_or("config.toml has no directory")?;
-    let tmp = dir.join(".config.toml.tune");
-    std::fs::write(&tmp, &new)
-        .and_then(|()| std::fs::rename(&tmp, &real))
-        .map_err(|e| format!("{}: {e}", real.display()))?;
+    app_config::replace_file(&real, new.as_bytes()).map_err(|e| format!("{}: {e}", real.display()))?;
     println!("cavawall-tune: wrote {}", real.display());
     if !edit.reload {
         return Ok("written".to_owned());
