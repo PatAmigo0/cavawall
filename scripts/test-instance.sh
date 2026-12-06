@@ -27,6 +27,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 want=${CAVAWALL_BIN:-$here/../target/release/cavawall}
 bin=$(realpath -e -- "$want") || { echo "test-instance: no binary at $want" >&2; exit 1; }
 cfg=$(realpath -e -- "$1") || { echo "test-instance: no config at $1" >&2; exit 1; }
+# The subcommands $CTL runs, move and status among them, are cavawallctl's,
+# found beside the binary: without it they fail and a test reads stale state
+[ -x "$(dirname "$bin")/cavawallctl" ] || echo "test-instance: no cavawallctl beside $bin; \$CTL commands will fail" >&2
 shift
 RT=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/cavawall-test.XXXXXX")
 chmod 700 "$RT"
