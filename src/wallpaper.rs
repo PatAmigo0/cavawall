@@ -82,27 +82,53 @@ fn first_line(text: &str) -> Option<PathBuf> {
     Some(expand(line))
 }
 
-/// A tool's output, or None if it fails or outlasts `LIMIT`: this runs on
-/// the visualiser's own loop, which a hung tool would stall
+/// How long a tool may take: this runs on the visualiser's own loop, which a
+/// hung tool would stall
+const TOOL_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A tool's output, or None if it fails or outlasts `TOOL_LIMIT`
 fn run(program: &str, args: &[String]) -> Option<String> {
-    use std::io::Read as _;
-    const LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
     let mut child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let out = collect(&mut child);
+    if out.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    out
+}
+
+/// The output of a tool that exits well, read while it runs: a full pipe
+/// would block it until the limit
+fn collect(child: &mut std::process::Child) -> Option<String> {
+    use std::io::Read as _;
+    let mut stdout = child.stdout.take()?;
+    if !set_nonblocking(&stdout) {
+        return None;
+    }
+    let mut out = Vec::new();
     let start = std::time::Instant::now();
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut out = Vec::new();
-                child.stdout.take()?.read_to_end(&mut out).ok()?;
+        if stdout.read_to_end(&mut out).is_err_and(|e| e.kind() != std::io::ErrorKind::WouldBlock) {
+            return None;
+        }
+        match child.try_wait().ok()? {
+            Some(status) => {
+                let _ = stdout.read_to_end(&mut out);
                 return status.success().then(|| String::from_utf8_lossy(&out).into_owned());
             }
-            Ok(None) if start.elapsed() < LIMIT => std::thread::sleep(std::time::Duration::from_millis(5)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+            None if start.elapsed() < TOOL_LIMIT => std::thread::sleep(std::time::Duration::from_millis(5)),
+            None => return None,
         }
+    }
+}
+
+/// Reads that return WouldBlock on an empty pipe instead of waiting on it
+fn set_nonblocking(pipe: &impl std::os::fd::AsRawFd) -> bool {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: fcntl on a descriptor the borrow keeps open, with no memory passed
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
     }
 }
 
@@ -226,6 +252,13 @@ pub fn parse_waypaper(ini: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// More than a pipe holds arrives whole instead of blocking the tool
+    #[test]
+    fn a_tool_that_writes_a_lot_is_read_whole() {
+        let out = run("sh", &["-c".to_owned(), "yes | head -c 200000".to_owned()]);
+        assert_eq!(out.map(|s| s.len()), Some(200_000));
+    }
 
     #[test]
     fn a_tool_that_hangs_is_given_up_on() {
