@@ -58,9 +58,8 @@ background_color = { hex = "#000000", alpha = 0.0 }
 # for one). Point it at a source that stays put across output switches.
 # audio_source = ""
 # Seconds of silence before the analysis sleeps, as cava's does: no frames,
-# and capture only listens for a moment once a second rather than taking every
-# buffer, so a long silence costs next to nothing. The first sound after it
-# waits for that moment.
+# and capture runs only while something plays into the sink, so a long
+# silence costs next to nothing. The first sound wakes it at once.
 # sleep_timer = 5
 # On Hyprland with cavawall's plugin loaded (hyprland/, `hyprpm add` this
 # repository), the compositor draws the bars in its own frame and cavawall
