@@ -336,18 +336,18 @@ pub(crate) fn run() {
         }
     }
 
-    // One engine per bar count, all at the highest rate any look asks for:
-    // cava's rate is how many samples a frame takes, which they share
+    // One row of the analysis per bar count, all at the highest rate any look
+    // asks for: cava's rate is how many samples a frame takes, which they share
     let framerate = looks.iter().map(|l| l.framerate).max().unwrap_or(config.general.framerate);
     let mut counts: Vec<u32> = Vec::new();
     for l in &mut looks {
-        l.engine = counts.iter().position(|n| *n == l.cava_bars).unwrap_or_else(|| {
+        l.row = counts.iter().position(|n| *n == l.cava_bars).unwrap_or_else(|| {
             counts.push(l.cava_bars);
             counts.len() - 1
         });
     }
-    let settings: Vec<_> = counts.iter().map(|n| crate::audio::settings(&config, framerate, *n)).collect();
-    let audio = crate::audio::Audio::new(&settings, config.general.audio_source.as_deref()).unwrap_or_else(|e| fatal!("{e}"));
+    let counts: Vec<usize> = counts.iter().map(|n| *n as usize).collect();
+    let audio = crate::audio::Audio::new(crate::audio::settings(&config, framerate), &counts, config.general.audio_source.as_deref()).unwrap_or_else(|e| fatal!("{e}"));
     // The one failure a person meets by running this outside a Wayland
     // session: a message, not a panic
     let conn = Connection::connect_to_env().unwrap_or_else(|e| fatal!("cannot reach a Wayland compositor ({e}); is WAYLAND_DISPLAY set?"));

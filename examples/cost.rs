@@ -59,10 +59,9 @@ fn main() {
         let per = (s.rate / s.framerate) as usize;
         let audio = signal(per * 4_000);
         let mut e = Engine::new(s).unwrap();
-        let mut frame = vec![0u16; s.bars];
         let chunk = |k: usize| &audio[(k % 4_000) * per..(k % 4_000 + 1) * per];
         for k in 0..200 {
-            e.frame(chunk(k), &mut frame);
+            e.frame(chunk(k));
         }
         let (mut spent, frames) = (Duration::ZERO, if cold { 1_000u32 } else { 3_000 });
         for k in 0..frames as usize {
@@ -70,7 +69,7 @@ fn main() {
                 evict(&mut junk);
             }
             let c = cpu();
-            e.frame(chunk(k), &mut frame);
+            e.frame(chunk(k));
             spent += cpu().saturating_sub(c);
         }
         println!("{name}: {:.1?} a frame{}", spent / frames, if cold { " from cold caches" } else { " flat out" });
@@ -81,7 +80,7 @@ fn main() {
         let (start, c) = (Instant::now(), cpu());
         let mut k = 0;
         while start.elapsed() < Duration::from_secs(paced) {
-            e.frame(chunk(k), &mut frame);
+            e.frame(chunk(k));
             k += 1;
             if let Some(wait) = (start + period * k as u32).checked_duration_since(Instant::now()) {
                 std::thread::sleep(wait);

@@ -406,44 +406,56 @@ struct Bands {
 }
 
 impl Bands {
-    /// Each bar's eq'd sum of its bins, both channels into `out`, left
-    /// first: one channel's FFTs and sums, then the other's in the same
-    /// buffers. An FFT no bar reads is not run: past 100 Hz the bass one's
-    /// only use is the bars below it
-    fn fill<B, T, S, X>(&self, (bass, treble, scratch): (&mut B, &mut T, &mut X), raw: (&[i16], usize), low: (&[S], usize), used: [bool; 2], out: &mut [f64])
+    /// Each bar's eq'd sum of its bins in channel `ch`, from the spectra the
+    /// FFTs hold now, into that channel's half of `out`
+    fn sum<B, T, S>(&self, ch: usize, (bass, treble): (&B, &T), out: &mut [f64])
     where
-        B: Spectrum<S, Scratch = X>,
-        T: Spectrum<i16, Scratch = X>,
-        S: Copy,
-        X: ?Sized,
+        B: Spectrum<S> + ?Sized,
+        T: Spectrum<i16> + ?Sized,
     {
         let bars = self.eq.len();
-        let (rl, ll) = (raw.0.len() / 2, low.0.len() / 2);
-        for ch in (0..2).filter(|&ch| used[ch]) {
-            let out = &mut out[ch * bars..(ch + 1) * bars];
-            if self.bass > 0 {
-                bass.run(&low.0[ch * ll..(ch + 1) * ll], low.1, scratch);
-            }
-            if self.bass < bars {
-                treble.run(&raw.0[ch * rl..(ch + 1) * rl], raw.1, scratch);
-            }
-            for (n, v) in out.iter_mut().enumerate() {
-                let sum = if n < self.bass { bass.band(self.bins[n].clone()) } else { treble.band(self.bins[n].clone()) };
-                *v = sum * self.eq[n];
-            }
+        for (n, v) in out[ch * bars..(ch + 1) * bars].iter_mut().enumerate() {
+            let sum = if n < self.bass { bass.band(self.bins[n].clone()) } else { treble.band(self.bins[n].clone()) };
+            *v = sum * self.eq[n];
         }
     }
 }
 
-/// cavacore's plan and state, for stereo input
-struct Plan {
+/// Every row's band sums, both channels into each row's `out`, left first:
+/// one channel's FFTs, every row's sums, then the other channel in the same
+/// buffers. An FFT no row reads is not run: past 100 Hz the bass one's only
+/// use is the bars below it
+fn fill_rows<B, T, S, X>((bass, treble, scratch): (&mut B, &mut T, &mut X), raw: (&[i16], usize), low: (&[S], usize), used: [bool; 2], rows: &mut [Row])
+where
+    B: Spectrum<S, Scratch = X>,
+    T: Spectrum<i16, Scratch = X>,
+    S: Copy,
+    X: ?Sized,
+{
+    let (rl, ll) = (raw.0.len() / 2, low.0.len() / 2);
+    let bass_read = rows.iter().any(|r| r.bands.bass > 0);
+    let treble_read = rows.iter().any(|r| r.bands.bass < r.bands.eq.len());
+    for ch in (0..2).filter(|&ch| used[ch]) {
+        if bass_read {
+            bass.run(&low.0[ch * ll..(ch + 1) * ll], low.1, scratch);
+        }
+        if treble_read {
+            treble.run(&raw.0[ch * rl..(ch + 1) * rl], raw.1, scratch);
+        }
+        for row in rows.iter_mut() {
+            row.bands.sum::<B, T, S>(ch, (bass, treble), &mut row.out);
+        }
+    }
+}
+
+/// The input every bar count reads: the newest frames, the bass frames kept
+/// at an eighth of the rate, and the two FFTs over them. Only which bins a
+/// bar sums depends on the count, so one transform serves every count
+struct Input {
     rate: u32,
-    autosens: bool,
-    sens: f64,
-    sens_init: bool,
+    /// cavacore's estimate of the frame rate, from the batches it is handed
     framerate: f64,
     frame_skip: u32,
-    noise_reduction: f64,
     /// The channels anything shows: a one-sided layout leaves the other
     /// channel's FFTs and smoothing undone, and its bars at zero
     used: [bool; 2],
@@ -458,12 +470,28 @@ struct Plan {
     ffts: Ffts,
     /// For the fast bass FFT, when it runs on decimated frames
     decimated: Option<Decimated>,
+}
+
+/// One bar count's share: which bins its bars sum, cavacore's smoothing and
+/// sensitivity, and cava.c's output stage
+struct Row {
     bands: Bands,
-    /// Per bar of both channels, left first
+    sens: f64,
+    sens_init: bool,
+    /// `cava_out`, then the smoothing state, per bar of both channels, left first
+    out: Box<[f64]>,
     fall: Box<[f64]>,
     mem: Box<[f64]>,
     peak: Box<[f64]>,
     prev: Box<[f64]>,
+    /// `bars_left` and `bars_right`, and the scratch monstercat and waves
+    /// sweep with
+    left: Box<[f32]>,
+    right: Box<[f32]>,
+    envelope: Box<[f64]>,
+    parabolas: Parabolas,
+    /// The frame, a height a bar
+    frame: Box<[u16]>,
 }
 
 /// The FFT size cavacore picks for a rate
@@ -560,139 +588,108 @@ fn bands(bars: usize, rate: u32, bass_size: usize, size: usize, low: u32, high: 
     (bins, eq, bass_bars)
 }
 
-impl Plan {
-    #[cold]
-    #[inline(never)]
-    fn new(bars: usize, rate: u32, used: [bool; 2], autosens: bool, noise_reduction: f64, (low, high): (u32, u32), precise: bool) -> Result<Self, String> {
-        let size = fft_size(rate);
-        if !(1..=384_000).contains(&rate) {
-            return Err(format!("sample rate {rate} is outside 1..384000"));
+impl Input {
+    /// `cava_execute`'s first half: `new` frames into the ring, and the bass
+    /// ones kept. True when every frame of them was silent
+    fn take_in(&mut self, new: &[[i16; 2]]) -> bool {
+        let len = self.len;
+        // cava keeps the oldest of an oversized batch
+        let new = &new[..new.len().min(len)];
+        if new.is_empty() {
+            self.frame_skip = self.frame_skip.saturating_add(1);
+            return true;
         }
-        if bars < 1 || bars > size / 2 + 1 {
-            return Err(format!("{bars} bars per channel is outside 1..{} at {rate} Hz", size / 2 + 1));
-        }
-        if low < 1 || low >= high || high > rate / 2 {
-            return Err(format!("cut-offs {low}..{high} Hz must rise and stay under {} Hz", rate / 2));
-        }
-        let bass_size = size * 2;
-        let (bins, eq, bass_bars) = bands(bars, rate, bass_size, size, low, high);
-        // One past the highest bin each FFT's bars read
-        let top = |r: &[std::ops::Range<usize>]| r.iter().map(|b| b.end).max().unwrap_or(1);
-        let (bass_top, treble_top) = (top(&bins[..bass_bars]), top(&bins[bass_bars..]));
-        // Decimated, the bass bins must stay under the kept rate's Nyquist
-        let decimate = !precise && bass_top <= bass_size / DECIMATE / 2 + 1;
-        let ffts = if precise {
-            let mut planner = RealFftPlanner::new();
-            let (bass, treble) = (Fft::new(bass_size, &mut planner), Fft::new(size, &mut planner));
-            let scratch = vec![Complex::new(0.0, 0.0); bass.scratch_len().max(treble.scratch_len())].into_boxed_slice();
-            Ffts::Exact(bass, treble, scratch)
-        } else {
-            let mut planner = rustfft::FftPlanner::new();
-            let bass = if decimate { FastFft::decimated(bass_size, bass_top, &mut planner) } else { FastFft::new(bass_size, bass_top, &mut planner) };
-            let treble = FastFft::new(size, treble_top, &mut planner);
-            let scratch = vec![Complex::new(0.0, 0.0); bass.scratch_len().max(treble.scratch_len())].into_boxed_slice();
-            Ffts::Fast(bass, treble, scratch)
+        self.framerate -= self.framerate / 64.0;
+        self.framerate += f64::from(self.rate) * f64::from(self.frame_skip) / new.len() as f64 / 64.0;
+        self.frame_skip = 1;
+        let was_silent = self.quiet == len;
+        let loud = new.iter().rposition(|f| f[0] != 0 || f[1] != 0);
+        let silence = loud.is_none();
+        self.quiet = match loud {
+            Some(i) => new.len() - 1 - i,
+            None => (self.quiet + new.len()).min(len),
         };
-        let zeros = || vec![0.0; bars * 2].into_boxed_slice();
-        Ok(Self {
-            rate,
-            autosens,
+        // The decimator filters each frame it keeps with the ones before
+        // it, so a batch near the ring's length goes in two halves: each
+        // is filtered before the next one lands on that history
+        let half = if self.decimated.is_some() && new.len() > len - TAPS.len() { new.len() / 2 } else { new.len() };
+        for part in [&new[..half], &new[half..]] {
+            if part.is_empty() {
+                continue;
+            }
+            // Silence written over silence changes nothing but where the
+            // oldest frame is
+            if !(silence && was_silent) {
+                let (l, r) = self.ring.split_at_mut(len);
+                let (a, b) = part.split_at(part.len().min(len - self.head));
+                for ((l, r), f) in l[self.head..].iter_mut().zip(&mut r[self.head..]).zip(a) {
+                    *l = f[0];
+                    *r = f[1];
+                }
+                for ((l, r), f) in l.iter_mut().zip(r.iter_mut()).zip(b) {
+                    *l = f[0];
+                    *r = f[1];
+                }
+            }
+            self.head = (self.head + part.len()) % len;
+            if let Some(d) = &mut self.decimated {
+                d.push(&self.ring, self.head, part.len(), silence && was_silent);
+            }
+        }
+        silence
+    }
+
+    /// Every row's band sums from the newest frames, or zero once every
+    /// window is silent
+    fn spectra(&mut self, rows: &mut [Row]) {
+        if self.quiet >= self.len {
+            for r in rows.iter_mut() {
+                r.out.fill(0.0);
+            }
+            return;
+        }
+        let raw = (&*self.ring, self.head);
+        match (&mut self.ffts, &self.decimated) {
+            (Ffts::Fast(b, t, x), Some(d)) => fill_rows((b, t, &mut **x), raw, (&*d.ring, d.head), self.used, rows),
+            (Ffts::Fast(b, t, x), None) => fill_rows((b, t, &mut **x), raw, raw, self.used, rows),
+            (Ffts::Exact(b, t, x), _) => fill_rows((b, t, &mut **x), raw, raw, self.used, rows),
+        }
+    }
+}
+
+impl Row {
+    fn new(bands: Bands, per_channel: usize, bars: usize) -> Self {
+        let zeros = || vec![0.0; per_channel * 2].into_boxed_slice();
+        let zeros32 = || vec![0.0f32; per_channel].into_boxed_slice();
+        Self {
+            bands,
             sens: 1.0,
             sens_init: true,
-            framerate: 75.0,
-            frame_skip: 1,
-            noise_reduction,
-            used,
-            ring: vec![0; bass_size * 2].into_boxed_slice(),
-            len: bass_size,
-            head: 0,
-            quiet: bass_size,
-            ffts,
-            decimated: decimate.then(|| Decimated::new(bass_size / DECIMATE)),
-            bands: Bands { bins: bins.into_boxed_slice(), eq: eq.into_boxed_slice(), bass: bass_bars },
+            out: zeros(),
             fall: zeros(),
             mem: zeros(),
             peak: zeros(),
             prev: zeros(),
-        })
+            left: zeros32(),
+            right: zeros32(),
+            envelope: vec![0.0; per_channel].into_boxed_slice(),
+            parabolas: Parabolas::new(f64::from((HEIGHT / 912.76) as f32), per_channel),
+            frame: vec![0; bars].into_boxed_slice(),
+        }
     }
 
-    /// `cava_execute`: `new` frames in, both channels' bars out, left first
+    /// `cava_execute`'s second half over this row's sums: sensitivity,
+    /// falloff and integral, and the sensitivity's next step
     #[expect(clippy::suboptimal_flops, reason = "cavacore's unfused arithmetic, so the frames match its own")]
-    fn execute(&mut self, new: &[[i16; 2]], out: &mut [f64]) {
-        let len = self.len;
-        // cava keeps the oldest of an oversized batch
-        let new = &new[..new.len().min(len)];
-        let mut silence = true;
-        if new.is_empty() {
-            self.frame_skip = self.frame_skip.saturating_add(1);
-        } else {
-            self.framerate -= self.framerate / 64.0;
-            self.framerate += f64::from(self.rate) * f64::from(self.frame_skip) / new.len() as f64 / 64.0;
-            self.frame_skip = 1;
-            let was_silent = self.quiet == len;
-            let loud = new.iter().rposition(|f| f[0] != 0 || f[1] != 0);
-            silence = loud.is_none();
-            self.quiet = match loud {
-                Some(i) => new.len() - 1 - i,
-                None => (self.quiet + new.len()).min(len),
-            };
-            // The decimator filters each frame it keeps with the ones before
-            // it, so a batch near the ring's length goes in two halves: each
-            // is filtered before the next one lands on that history
-            let half = if self.decimated.is_some() && new.len() > len - TAPS.len() { new.len() / 2 } else { new.len() };
-            for part in [&new[..half], &new[half..]] {
-                if part.is_empty() {
-                    continue;
-                }
-                // Silence written over silence changes nothing but where the
-                // oldest frame is
-                if !(silence && was_silent) {
-                    let (l, r) = self.ring.split_at_mut(len);
-                    let (a, b) = part.split_at(part.len().min(len - self.head));
-                    for ((l, r), f) in l[self.head..].iter_mut().zip(&mut r[self.head..]).zip(a) {
-                        *l = f[0];
-                        *r = f[1];
-                    }
-                    for ((l, r), f) in l.iter_mut().zip(r.iter_mut()).zip(b) {
-                        *l = f[0];
-                        *r = f[1];
-                    }
-                }
-                self.head = (self.head + part.len()) % len;
-                if let Some(d) = &mut self.decimated {
-                    d.push(&self.ring, self.head, part.len(), silence && was_silent);
-                }
-            }
-        }
-
-        if self.quiet < len {
-            let raw = (&*self.ring, self.head);
-            match (&mut self.ffts, &self.decimated) {
-                (Ffts::Fast(b, t, x), Some(d)) => self.bands.fill((b, t, &mut **x), raw, (&*d.ring, d.head), self.used, out),
-                (Ffts::Fast(b, t, x), None) => self.bands.fill((b, t, &mut **x), raw, raw, self.used, out),
-                (Ffts::Exact(b, t, x), _) => self.bands.fill((b, t, &mut **x), raw, raw, self.used, out),
-            }
-        } else {
-            out.fill(0.0);
-        }
-
-        if self.autosens {
-            for v in out.iter_mut() {
+    fn settle(&mut self, silence: bool, (autosens, fused): (bool, bool), framerate_mod: f64, mods: (f64, f64, f64)) {
+        if autosens {
+            for v in &mut self.out {
                 *v *= self.sens;
             }
         }
-        let framerate_mod = 66.0 / self.framerate;
-        // Used only past the gate; below it, at 0, it would be infinite
-        let gravity_mod = if self.noise_reduction > 0.1 { framerate_mod.powf(2.5) * 2.0 / self.noise_reduction } else { 0.0 };
-        let integral_mod = framerate_mod.powf(0.1);
-        let bars = &mut Bars { out, fall: &mut self.fall, mem: &mut self.mem, peak: &mut self.peak, prev: &mut self.prev };
-        let mods = (self.noise_reduction, gravity_mod, integral_mod);
-        let overshoot = match self.ffts {
-            Ffts::Fast(..) => smooth::<true>(bars, mods, self.autosens),
-            Ffts::Exact(..) => smooth::<false>(bars, mods, self.autosens),
-        };
-        if self.autosens {
+        let bars = &mut Bars { out: &mut self.out, fall: &mut self.fall, mem: &mut self.mem, peak: &mut self.peak, prev: &mut self.prev };
+        let overshoot = if fused { smooth::<true>(bars, mods, autosens) } else { smooth::<false>(bars, mods, autosens) };
+        if autosens {
             if overshoot {
                 self.sens *= 1.0 - 0.02 * framerate_mod;
                 self.sens_init = false;
@@ -705,11 +702,47 @@ impl Plan {
         }
     }
 
-    /// Silent input, and nothing left falling: every frame from here is zero
-    /// until a sample is not
-    #[cfg(test)]
-    fn settled(&self) -> bool {
-        self.quiet == self.len && self.mem.iter().chain(&*self.prev).all(|v| *v == 0.0)
+    /// cava.c's output stage: the sums scaled to its 16 bits, monstercat or
+    /// waves, and the channels laid out into `frame`
+    fn output(&mut self, settings: &Settings, used: [bool; 2]) {
+        let n = self.left.len();
+        for (i, v) in self.out.iter().enumerate() {
+            let v = (v * settings.sens).clamp(0.0, 1.0) * HEIGHT;
+            if i < n {
+                self.left[i] = v as f32;
+            } else {
+                self.right[i - n] = v as f32;
+            }
+        }
+        if settings.monstercat != 0.0 {
+            for (_, bars) in [&mut self.left, &mut self.right].into_iter().enumerate().filter(|(ch, _)| used[*ch]) {
+                if settings.waves {
+                    waves(bars, &mut self.parabolas);
+                } else if settings.monstercat > 0.0 {
+                    monstercat(bars, settings.monstercat * 1.5, &mut self.envelope);
+                }
+            }
+        }
+        let cells = &mut *self.frame;
+        let cell = |v: f32| (v as i32).clamp(0, 65_535) as u16;
+        match settings.layout {
+            Layout::Stereo => {
+                let (l, r) = cells.split_at_mut(self.left.len());
+                for (c, v) in l.iter_mut().zip(self.left.iter().rev()) {
+                    *c = cell(*v);
+                }
+                for (c, v) in r.iter_mut().zip(&*self.right) {
+                    *c = cell(*v);
+                }
+            }
+            Layout::Average => {
+                for ((c, l), r) in cells.iter_mut().zip(&*self.left).zip(&*self.right) {
+                    *c = cell((l + r) / 2.0);
+                }
+            }
+            Layout::Left => cells.iter_mut().zip(&*self.left).for_each(|(c, v)| *c = cell(*v)),
+            Layout::Right => cells.iter_mut().zip(&*self.right).for_each(|(c, v)| *c = cell(*v)),
+        }
     }
 }
 
@@ -755,18 +788,14 @@ fn smooth<const FUSED: bool>(b: &mut Bars<'_>, (noise_reduction, gravity_mod, in
     overshoot
 }
 
-/// cava.c's frame: what to take from the input, the plan, the output stage
+/// cava.c's frame: what to take from the input, cavacore, the output stage.
+/// One input and one pair of FFTs serve a row for each bar count asked for
 pub struct Engine {
-    plan: Plan,
+    input: Input,
+    rows: Box<[Row]>,
     settings: Settings,
-    /// `cava_out`, both channels
-    out: Box<[f64]>,
-    /// `bars_left` and `bars_right`, and the scratch monstercat and waves
-    /// sweep with
-    left: Box<[f32]>,
-    right: Box<[f32]>,
-    envelope: Box<[f64]>,
-    parabolas: Parabolas,
+    /// `noise_reduction`, clamped as cavacore takes it
+    noise_reduction: f64,
     /// Frames cava takes per frame when it meters its input, and whether it
     /// does
     per_frame: usize,
@@ -777,20 +806,34 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// One row, of `settings.bars`
+    ///
+    /// # Errors
+    /// Settings cavacore refuses
+    pub fn new(settings: Settings) -> Result<Self, String> {
+        Self::with_counts(settings, &[settings.bars])
+    }
+
+    /// A row for each of `counts`, every one reading one input and one pair
+    /// of FFTs: `settings.bars` is not read
+    ///
     /// # Errors
     /// Settings cavacore refuses
     #[cold]
     #[inline(never)]
-    pub fn new(settings: Settings) -> Result<Self, String> {
+    pub fn with_counts(settings: Settings, counts: &[usize]) -> Result<Self, String> {
         // A NaN passes every clamp and stays in the smoothing for good
         for (name, v) in [("sensitivity", settings.sens), ("noise_reduction", settings.noise_reduction), ("monstercat", settings.monstercat)] {
             if !v.is_finite() {
                 return Err(format!("{name} must be a finite number, not {v}"));
             }
         }
-        let per_channel = if settings.layout == Layout::Stereo { settings.bars / 2 } else { settings.bars };
-        if settings.layout == Layout::Stereo && !settings.bars.is_multiple_of(2) {
-            return Err(format!("stereo needs an even bar count, not {}", settings.bars));
+        if counts.is_empty() {
+            return Err("no bar count to analyse for".to_owned());
+        }
+        let stereo = settings.layout == Layout::Stereo;
+        if let Some(n) = counts.iter().find(|n| stereo && !n.is_multiple_of(2)) {
+            return Err(format!("stereo needs an even bar count, not {n}"));
         }
         // Automatic sensitivity reacts to both channels, shown or not, so
         // only without it is a hidden channel left out
@@ -799,26 +842,61 @@ impl Engine {
             Layout::Right if !settings.autosens => [false, true],
             _ => [true, true],
         };
-        let plan = Plan::new(
-            per_channel,
-            settings.rate,
-            used,
-            settings.autosens,
-            settings.noise_reduction.clamp(0.0, 1.0),
-            (settings.low_cut_off, settings.high_cut_off),
-            settings.precise,
-        )?;
+        let (rate, low, high) = (settings.rate, settings.low_cut_off, settings.high_cut_off);
+        let size = fft_size(rate);
+        if !(1..=384_000).contains(&rate) {
+            return Err(format!("sample rate {rate} is outside 1..384000"));
+        }
+        let bass_size = size * 2;
+        let mut rows = Vec::with_capacity(counts.len());
+        // One past the highest bin any row's bars read in each FFT
+        let (mut bass_top, mut treble_top) = (1, 1);
+        for &bars in counts {
+            let per_channel = if stereo { bars / 2 } else { bars };
+            if per_channel < 1 || per_channel > size / 2 + 1 {
+                return Err(format!("{per_channel} bars per channel is outside 1..{} at {rate} Hz", size / 2 + 1));
+            }
+            if low < 1 || low >= high || high > rate / 2 {
+                return Err(format!("cut-offs {low}..{high} Hz must rise and stay under {} Hz", rate / 2));
+            }
+            let (bins, eq, bass) = bands(per_channel, rate, bass_size, size, low, high);
+            let top = |r: &[std::ops::Range<usize>]| r.iter().map(|b| b.end).max().unwrap_or(1);
+            bass_top = bass_top.max(top(&bins[..bass]));
+            treble_top = treble_top.max(top(&bins[bass..]));
+            rows.push(Row::new(Bands { bins: bins.into_boxed_slice(), eq: eq.into_boxed_slice(), bass }, per_channel, bars));
+        }
+        // Decimated, the bass bins must stay under the kept rate's Nyquist
+        let decimate = !settings.precise && bass_top <= bass_size / DECIMATE / 2 + 1;
+        let ffts = if settings.precise {
+            let mut planner = RealFftPlanner::new();
+            let (bass, treble) = (Fft::new(bass_size, &mut planner), Fft::new(size, &mut planner));
+            let scratch = vec![Complex::new(0.0, 0.0); bass.scratch_len().max(treble.scratch_len())].into_boxed_slice();
+            Ffts::Exact(bass, treble, scratch)
+        } else {
+            let mut planner = rustfft::FftPlanner::new();
+            let bass = if decimate { FastFft::decimated(bass_size, bass_top, &mut planner) } else { FastFft::new(bass_size, bass_top, &mut planner) };
+            let treble = FastFft::new(size, treble_top, &mut planner);
+            let scratch = vec![Complex::new(0.0, 0.0); bass.scratch_len().max(treble.scratch_len())].into_boxed_slice();
+            Ffts::Fast(bass, treble, scratch)
+        };
         let framerate = settings.framerate.max(1);
-        let per_frame = (settings.rate / framerate) as usize;
-        let zeros32 = || vec![0.0f32; per_channel].into_boxed_slice();
+        let per_frame = (rate / framerate) as usize;
         Ok(Self {
-            plan,
+            input: Input {
+                rate,
+                framerate: 75.0,
+                frame_skip: 1,
+                used,
+                ring: vec![0; bass_size * 2].into_boxed_slice(),
+                len: bass_size,
+                head: 0,
+                quiet: bass_size,
+                ffts,
+                decimated: decimate.then(|| Decimated::new(bass_size / DECIMATE)),
+            },
+            rows: rows.into_boxed_slice(),
             settings,
-            out: vec![0.0; per_channel * 2].into_boxed_slice(),
-            left: zeros32(),
-            right: zeros32(),
-            envelope: vec![0.0; per_channel].into_boxed_slice(),
-            parabolas: Parabolas::new(f64::from((HEIGHT / 912.76) as f32), per_channel),
+            noise_reduction: settings.noise_reduction.clamp(0.0, 1.0),
             per_frame,
             buffered: per_frame < 512,
             silent: 0,
@@ -826,9 +904,9 @@ impl Engine {
         })
     }
 
-    /// Bars in each frame
-    pub const fn bars(&self) -> usize {
-        self.settings.bars
+    /// Bars in row `i`'s frames
+    pub fn bars(&self, i: usize) -> usize {
+        self.rows[i].frame.len()
     }
 
     /// How many of `pending` frames the next frame takes. cava takes all of
@@ -865,50 +943,33 @@ impl Engine {
         self.asleep()
     }
 
-    /// One frame of cava's raw 16-bit output into `frame`, a height a bar,
-    /// from the frames `take` chose
-    pub fn frame(&mut self, samples: &[[i16; 2]], frame: &mut [u16]) {
-        self.plan.execute(samples, &mut self.out);
-        let n = self.left.len();
-        for (i, v) in self.out.iter().enumerate() {
-            let v = (v * self.settings.sens).clamp(0.0, 1.0) * HEIGHT;
-            if i < n {
-                self.left[i] = v as f32;
-            } else {
-                self.right[i - n] = v as f32;
-            }
+    /// Every row's next frame of cava's raw 16-bit output, from the frames
+    /// `take` chose; `row` reads them
+    pub fn frame(&mut self, samples: &[[i16; 2]]) {
+        let silence = self.input.take_in(samples);
+        self.input.spectra(&mut self.rows);
+        let framerate_mod = 66.0 / self.input.framerate;
+        let nr = self.noise_reduction;
+        // Used only past the gate; below it, at 0, it would be infinite
+        let gravity_mod = if nr > 0.1 { framerate_mod.powf(2.5) * 2.0 / nr } else { 0.0 };
+        let integral_mod = framerate_mod.powf(0.1);
+        let modes = (self.settings.autosens, matches!(self.input.ffts, Ffts::Fast(..)));
+        for row in &mut self.rows {
+            row.settle(silence, modes, framerate_mod, (nr, gravity_mod, integral_mod));
+            row.output(&self.settings, self.input.used);
         }
-        if self.settings.monstercat != 0.0 {
-            let used = self.plan.used;
-            for (_, bars) in [&mut self.left, &mut self.right].into_iter().enumerate().filter(|(ch, _)| used[*ch]) {
-                if self.settings.waves {
-                    waves(bars, &mut self.parabolas);
-                } else if self.settings.monstercat > 0.0 {
-                    monstercat(bars, self.settings.monstercat * 1.5, &mut self.envelope);
-                }
-            }
-        }
-        // Sliced once, so a short `frame` fails here and the loops carry no checks
-        let cells = &mut frame[..self.settings.bars];
-        let cell = |v: f32| (v as i32).clamp(0, 65_535) as u16;
-        match self.settings.layout {
-            Layout::Stereo => {
-                let (l, r) = cells.split_at_mut(self.left.len());
-                for (c, v) in l.iter_mut().zip(self.left.iter().rev()) {
-                    *c = cell(*v);
-                }
-                for (c, v) in r.iter_mut().zip(&*self.right) {
-                    *c = cell(*v);
-                }
-            }
-            Layout::Average => {
-                for ((c, l), r) in cells.iter_mut().zip(&*self.left).zip(&*self.right) {
-                    *c = cell((l + r) / 2.0);
-                }
-            }
-            Layout::Left => cells.iter_mut().zip(&*self.left).for_each(|(c, v)| *c = cell(*v)),
-            Layout::Right => cells.iter_mut().zip(&*self.right).for_each(|(c, v)| *c = cell(*v)),
-        }
+    }
+
+    /// Row `i`'s newest frame, a height a bar
+    pub fn row(&self, i: usize) -> &[u16] {
+        &self.rows[i].frame
+    }
+
+    /// Silent input, and nothing left falling: every frame from here is zero
+    /// until a sample is not
+    #[cfg(test)]
+    fn settled(&self) -> bool {
+        self.input.quiet == self.input.len && self.rows.iter().all(|r| r.mem.iter().chain(&*r.prev).all(|v| *v == 0.0))
     }
 }
 
@@ -1148,12 +1209,12 @@ mod tests {
         let base = Settings { autosens: false, sens: 3.0, monstercat: 1.5, ..Settings::default() };
         let mut alone = Engine::new(Settings { bars: 16, layout: Layout::Left, ..base }).unwrap();
         let mut both = Engine::new(Settings { bars: 32, layout: Layout::Stereo, ..base }).unwrap();
-        assert_eq!(alone.plan.used, [true, false]);
-        let (mut a, mut b) = (vec![0u16; 16], vec![0u16; 32]);
+        assert_eq!(alone.input.used, [true, false]);
         for k in 0..120 {
             let samples = stimulus(800, k * 800);
-            alone.frame(&samples, &mut a);
-            both.frame(&samples, &mut b);
+            alone.frame(&samples);
+            both.frame(&samples);
+            let (a, b) = (alone.row(0), both.row(0));
             for i in 0..16 {
                 assert_eq!(a[i], b[15 - i], "frame {k}, bar {i}");
             }
@@ -1165,20 +1226,19 @@ mod tests {
     #[test]
     fn silence_falls_then_settles() {
         let mut e = Engine::new(Settings { bars: 16, ..Settings::default() }).unwrap();
-        let mut frame = vec![0u16; 16];
         let loud = stimulus(24_000, 0);
         for chunk in loud.chunks(800) {
-            e.frame(chunk, &mut frame);
+            e.frame(chunk);
         }
-        assert!(frame.iter().any(|b| *b != 0), "music lifts the bars");
+        assert!(e.row(0).iter().any(|b| *b != 0), "music lifts the bars");
         let quiet = vec![[0i16; 2]; 800];
         let mut frames = 0;
-        while !e.plan.settled() {
-            e.frame(&quiet, &mut frame);
+        while !e.settled() {
+            e.frame(&quiet);
             frames += 1;
             assert!(frames < 2_000, "never settled");
         }
-        assert!(frame.iter().all(|b| *b == 0));
+        assert!(e.row(0).iter().all(|b| *b == 0));
     }
 
     /// The sleep timer counts silent frames and wakes on the first sound
@@ -1196,9 +1256,9 @@ mod tests {
     /// batch's end lands on it
     #[test]
     fn a_whole_ring_at_once_decimates_as_pieces_do() {
-        let plan = || Plan::new(32, 48_000, [true, true], false, 0.77, (50, 10_000), false).unwrap();
-        let (mut whole, mut pieces) = (plan(), plan());
-        assert!(whole.decimated.is_some(), "the fast path decimates its bass");
+        let engine = || Engine::new(Settings { bars: 64, autosens: false, high_cut_off: 10_000, ..Settings::default() }).unwrap();
+        let (mut whole, mut pieces) = (engine(), engine());
+        assert!(whole.input.decimated.is_some(), "the fast path decimates its bass");
         let wave = |n: usize, step: usize| -> Vec<[i16; 2]> {
             (0..n)
                 .map(|i| {
@@ -1207,19 +1267,39 @@ mod tests {
                 })
                 .collect()
         };
-        let mut out = vec![0.0; 64];
         for chunk in wave(3000, 7).chunks(800) {
-            whole.execute(chunk, &mut out);
-            pieces.execute(chunk, &mut out);
+            whole.frame(chunk);
+            pieces.frame(chunk);
         }
-        let batch = wave(whole.len, 13);
-        whole.execute(&batch, &mut out);
+        let batch = wave(whole.input.len, 13);
+        whole.frame(&batch);
         for chunk in batch.chunks(800) {
-            pieces.execute(chunk, &mut out);
+            pieces.frame(chunk);
         }
-        let (a, b) = (whole.decimated.as_ref().unwrap(), pieces.decimated.as_ref().unwrap());
+        let (a, b) = (whole.input.decimated.as_ref().unwrap(), pieces.input.decimated.as_ref().unwrap());
         assert_eq!(a.head, b.head);
         assert!(a.ring == b.ring, "the decimated rings differ");
+    }
+
+    /// Rows of several bar counts on one input give each the frames an
+    /// engine of its own count would, on either path
+    #[test]
+    fn rows_share_one_spectrum_and_match_engines_of_their_own() {
+        for precise in [false, true] {
+            for (layout, counts) in [(Layout::Average, [12, 40]), (Layout::Stereo, [16, 76])] {
+                let base = Settings { layout, autosens: true, monstercat: 1.5, precise, ..Settings::default() };
+                let mut shared = Engine::with_counts(base, &counts).unwrap();
+                let mut own: Vec<Engine> = counts.iter().map(|&bars| Engine::new(Settings { bars, ..base }).unwrap()).collect();
+                for k in 0..200 {
+                    let samples = stimulus(800, k * 800);
+                    shared.frame(&samples);
+                    for (i, e) in own.iter_mut().enumerate() {
+                        e.frame(&samples);
+                        assert_eq!(shared.row(i), e.row(0), "{layout:?} {} bars, precise {precise}, frame {k}", counts[i]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1244,15 +1324,14 @@ mod tests {
             .collect();
         for bars in [12, 87, 200] {
             let mut e = Engine::new(Settings { rate: 48_000, framerate: 45, bars, layout: Layout::Average, autosens: false, ..Settings::default() }).unwrap();
-            let mut frame = vec![0u16; bars];
             for chunk in samples.chunks(1066).take(64) {
-                e.frame(chunk, &mut frame);
+                e.frame(chunk);
             }
             let start = std::time::Instant::now();
             let mut n = 0u32;
             for _ in 0..100 {
                 for chunk in samples.chunks(1066) {
-                    e.frame(chunk, &mut frame);
+                    e.frame(chunk);
                     n += 1;
                 }
             }
@@ -1288,16 +1367,16 @@ mod tests {
     fn frames_against_cava(precise: bool, tolerance: u16) {
         for (name, settings, golden) in reference::CASES {
             let mut e = Engine::new(Settings { precise, ..*settings }).unwrap();
-            let mut frame = vec![0u16; settings.bars];
             // cava writes each height as two bytes, little endian
             let golden: Vec<u16> = golden.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
-            let frames = golden.len() / frame.len();
+            let bars = settings.bars;
+            let frames = golden.len() / bars;
             let (mut worst, mut off) = (0u16, 0usize);
             for k in 0..frames {
                 let samples = stimulus(reference::CHUNK, k * reference::CHUNK);
-                e.frame(&samples, &mut frame);
-                let want = &golden[k * frame.len()..(k + 1) * frame.len()];
-                for (&got, &want) in frame.iter().zip(want) {
+                e.frame(&samples);
+                let want = &golden[k * bars..(k + 1) * bars];
+                for (&got, &want) in e.row(0).iter().zip(want) {
                     worst = worst.max(got.abs_diff(want));
                     off += usize::from(got != want);
                 }

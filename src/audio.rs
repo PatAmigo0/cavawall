@@ -21,13 +21,12 @@ pub fn layout(channels: Option<&str>, mono_option: Option<&str>) -> Layout {
 
 /// The cava keys of `[general]` and `[smoothing]`, with cava's defaults and
 /// cava's own scaling: sensitivity is a whole percentage, noise reduction a
-/// percentage of 1
-pub fn settings(config: &Config, framerate: u32, bars: u32) -> Settings {
+/// percentage of 1. The bar counts are the engine's rows
+pub fn settings(config: &Config, framerate: u32) -> Settings {
     let (g, s) = (&config.general, &config.smoothing);
     Settings {
         rate: capture::RATE,
         framerate,
-        bars: bars as usize,
         layout: layout(g.channels.as_deref(), g.mono_option.as_deref()),
         autosens: g.autosens.unwrap_or(true),
         sens: f64::from((g.sensitivity.unwrap_or(100.0) as i32).max(1)) / 100.0,
@@ -50,10 +49,9 @@ enum Source {
 pub struct Audio {
     source: Source,
     queue: Rc<RefCell<Queue>>,
-    /// One analysis per bar count asked for, each with its whole frame; the
-    /// bars drawn are the frame's start. All run at one rate, so the samples
-    /// one takes are the samples every one takes
-    engines: Vec<(Engine, Box<[u16]>)>,
+    /// The analysis: one input and one pair of FFTs, and a row of bars for
+    /// each count asked for. A row's bars drawn are its frame's start
+    engine: Engine,
     /// The owner wants sound: false while nothing is shown
     active: bool,
     /// Capture is running: while active and awake, and asleep only while
@@ -62,10 +60,8 @@ pub struct Audio {
 }
 
 impl Audio {
-    /// One engine per entry of `settings`, which is never empty and shares
-    /// one rate and frame rate
-    pub fn new(settings: &[Settings], source: Option<&str>) -> Result<Self, String> {
-        let first = settings.first().ok_or("no analysis asked for")?;
+    /// A row of the analysis for each of `counts`
+    pub fn new(settings: Settings, counts: &[usize], source: Option<&str>) -> Result<Self, String> {
         let queue = Rc::new(RefCell::new(Queue::new(Engine::PENDING_CAP)));
         let source = match std::env::var_os("CAVAWALL_PCM") {
             Some(path) => {
@@ -80,21 +76,14 @@ impl Audio {
             }
             // A quantum of about a frame: PipeWire wakes us about as often as
             // the frames do, and no more
-            None => Source::PipeWire(Capture::new(source, first.rate / first.framerate.max(1), Rc::clone(&queue))?),
+            None => Source::PipeWire(Capture::new(source, settings.rate / settings.framerate.max(1), Rc::clone(&queue))?),
         };
-        Self::with(settings, source, queue)
+        Self::with(settings, counts, source, queue)
     }
 
-    fn with(settings: &[Settings], source: Source, queue: Rc<RefCell<Queue>>) -> Result<Self, String> {
-        let engines = settings
-            .iter()
-            .map(|s| {
-                let engine = Engine::new(*s).map_err(|e| format!("cannot start the analysis: {e}"))?;
-                let frame = vec![0u16; engine.bars()].into_boxed_slice();
-                Ok((engine, frame))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        Ok(Self { source, queue, engines, active: true, capturing: true })
+    fn with(settings: Settings, counts: &[usize], source: Source, queue: Rc<RefCell<Queue>>) -> Result<Self, String> {
+        let engine = Engine::with_counts(settings, counts).map_err(|e| format!("cannot start the analysis: {e}"))?;
+        Ok(Self { source, queue, engine, active: true, capturing: true })
     }
 
     /// A descriptor for the event loop: readable means `dispatch` has work
@@ -152,9 +141,9 @@ impl Audio {
         Ok(sound)
     }
 
-    /// Every engine's next frame, from the audio taken since the last, as
-    /// cava would write it; `frame` reads them. False while the sleep timer
-    /// has it asleep
+    /// Every row's next frame, from the audio taken since the last, as cava
+    /// would write it; `frame` reads them. False while the sleep timer has
+    /// it asleep
     pub fn tick(&mut self) -> Result<bool, String> {
         let silent = {
             let mut q = self.queue.borrow_mut();
@@ -163,32 +152,27 @@ impl Audio {
             }
             q.frames.iter().all(|f| *f == [0, 0])
         };
-        let mut asleep = false;
-        for (engine, _) in &mut self.engines {
-            asleep = engine.sleeps(silent);
-        }
+        let asleep = self.engine.sleeps(silent);
         self.follow();
         if asleep {
             self.queue.borrow_mut().frames.clear();
             return Ok(false);
         }
         let mut q = self.queue.borrow_mut();
-        let take = self.engines[0].0.take(q.frames.len());
-        for (engine, frame) in &mut self.engines {
-            engine.frame(&q.frames[..take], frame);
-        }
+        let take = self.engine.take(q.frames.len());
+        self.engine.frame(&q.frames[..take]);
         q.frames.drain(..take);
         Ok(true)
     }
 
-    /// Engine `i`'s newest frame, a height a bar
+    /// Row `i`'s newest frame, a height a bar
     pub fn frame(&self, i: usize) -> &[u16] {
-        &self.engines[i].1
+        self.engine.row(i)
     }
 
     /// The sleep timer has run out: frames wait for sound
-    pub fn asleep(&self) -> bool {
-        self.engines.first().is_some_and(|(e, _)| e.asleep())
+    pub const fn asleep(&self) -> bool {
+        self.engine.asleep()
     }
 
     /// Stop or resume capture, for a hidden or shown visualiser. What was
@@ -243,7 +227,7 @@ mod tests {
         let (read, mut write) = unsafe { (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) };
         let settings = Settings { bars: 8, framerate: 10, sleep_timer: 1, ..Settings::default() };
         let queue = Rc::new(RefCell::new(Queue::new(Engine::PENDING_CAP)));
-        let mut audio = Audio::with(&[settings], Source::Pipe { file: read, carry: Vec::new() }, queue).unwrap();
+        let mut audio = Audio::with(settings, &[settings.bars], Source::Pipe { file: read, carry: Vec::new() }, queue).unwrap();
         for _ in 0..12 {
             write.write_all(&[0u8; 4 * 480]).unwrap();
             audio.dispatch().unwrap();
@@ -278,9 +262,9 @@ mod tests {
         assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) }, 0);
         // SAFETY: fresh descriptors, each owned once
         let (read, mut write) = unsafe { (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) };
-        let at = |bars| Settings { bars, framerate: 10, ..Settings::default() };
+        let settings = Settings { framerate: 10, ..Settings::default() };
         let queue = Rc::new(RefCell::new(Queue::new(Engine::PENDING_CAP)));
-        let mut audio = Audio::with(&[at(8), at(20)], Source::Pipe { file: read, carry: Vec::new() }, queue).unwrap();
+        let mut audio = Audio::with(settings, &[8, 20], Source::Pipe { file: read, carry: Vec::new() }, queue).unwrap();
         for _ in 0..10 {
             write.write_all(&loud()).unwrap();
             audio.dispatch().unwrap();

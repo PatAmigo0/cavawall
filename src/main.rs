@@ -1129,7 +1129,7 @@ impl AppState {
 
     /// Frames come on the clock: not while paused, and not asleep, when only
     /// sound brings one
-    fn on_clock(&self) -> bool {
+    const fn on_clock(&self) -> bool {
         !self.audio_paused && !self.audio.asleep()
     }
 
@@ -1226,7 +1226,7 @@ impl AppState {
         }
         let mut loud = false;
         for l in &mut self.looks {
-            l.frame.copy_from_slice(&self.audio.frame(l.engine)[..l.frame.len()]);
+            l.frame.copy_from_slice(&self.audio.frame(l.row)[..l.frame.len()]);
             loud |= !is_silent(&l.frame);
         }
         if loud {

@@ -56,8 +56,8 @@ pub struct Look {
     pub framerate_from: &'static str,
     /// What cava is asked for: one more than drawn for an odd stereo count
     pub cava_bars: u32,
-    /// Which analysis feeds this look
-    pub engine: usize,
+    /// Which row of the analysis feeds this look
+    pub row: usize,
     pub bar_width: f32,
     pub bar_stride: f32,
     pub bars_at: BarPlacement,
@@ -355,7 +355,7 @@ impl Look {
             framerate,
             framerate_from,
             cava_bars,
-            engine: 0,
+            row: 0,
             bar_width,
             bar_stride,
             bars_at,
