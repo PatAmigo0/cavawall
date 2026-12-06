@@ -547,16 +547,24 @@ pub(crate) fn run() {
 }
 
 /// The driver compiles once more at the first draw, for the state the
-/// program draws under. One instance of each look into the bootstrap
-/// surface, never presented, has that happen here
+/// program draws under. One instance of each look into a pixel of the
+/// surfaces' own format, never presented, has that happen here
 ///
 /// # Safety
-/// The context is current on the bootstrap surface and every look's GL is built
+/// The context is current and every look's GL is built
 unsafe fn warm_up(gpu: &gpu::Gpu, looks: &[look::Look]) {
-    let (mut vao, mut heights, mut storage, mut mask) = (0, 0, [0u32; 3], 0);
+    let (mut vao, mut heights, mut storage, mut mask, mut fbo, mut pixel) = (0, 0, [0u32; 3], 0, 0, 0);
     // SAFETY: the caller guarantees the context; every name is made here and
     // deleted before returning
     unsafe {
+        // The context may be on no surface: an RGBA8 pixel stands in for one
+        gl::GenFramebuffers(1, &raw mut fbo);
+        gl::GenRenderbuffers(1, &raw mut pixel);
+        gl::BindRenderbuffer(gl::RENDERBUFFER, pixel);
+        gl::RenderbufferStorage(gl::RENDERBUFFER, gl::RGBA8, 1, 1);
+        gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
+        gl::FramebufferRenderbuffer(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::RENDERBUFFER, pixel);
+        gl::Viewport(0, 0, 1, 1);
         gl::GenVertexArrays(1, &raw mut vao);
         gl::BindVertexArray(vao);
         gl::BindBuffer(gl::ARRAY_BUFFER, gpu.quad_vbo);
@@ -583,6 +591,9 @@ unsafe fn warm_up(gpu: &gpu::Gpu, looks: &[look::Look]) {
             gl::DrawArraysInstancedBaseInstance(gl::TRIANGLE_STRIP, 0, 4, 1, 0);
         }
         gl::Finish();
+        gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
+        gl::DeleteFramebuffers(1, &raw const fbo);
+        gl::DeleteRenderbuffers(1, &raw const pixel);
         gl::DeleteVertexArrays(1, &raw const vao);
         gl::DeleteBuffers(1, &raw const heights);
         gl::DeleteBuffers(3, storage.as_ptr());

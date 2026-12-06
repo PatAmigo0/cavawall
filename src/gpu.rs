@@ -20,27 +20,25 @@ pub struct Gpu {
     /// The view whose program, buffers and uniforms are bound. Anything else
     /// that binds GL state clears it
     pub bound: Option<u32>,
-    /// A surface never shown, current whenever no view's is: GL calls need
-    /// one, and an EGL window needs a surface to start from
-    bootstrap: (WlSurface, LayerSurface, WlEglSurface, egl::Surface),
+    /// Where the context rests while no view's surface is current
+    rest: Rest,
+}
+
+/// The context's place between views: on no surface at all, where EGL allows
+/// it, else on one made for the purpose and never shown
+enum Rest {
+    Surfaceless,
+    Bootstrap {
+        surface: egl::Surface,
+        /// What the EGL surface draws on, held for as long as it lives
+        _owners: (WlSurface, LayerSurface, WlEglSurface),
+    },
 }
 
 impl Gpu {
-    /// A desktop GL 4.3 context, current on a bootstrap surface, with the
-    /// state every draw shares set once
-    pub fn new(conn: &Connection, (compositor, layer_shell): (&CompositorState, &LayerShell), qh: &QueueHandle<AppState>, background: [f32; 4]) -> Self {
-        let surface = compositor.create_surface(qh);
-        let layer = layer_shell.create_layer_surface(qh, surface.clone(), Layer::Bottom, Some("cavawall"), None);
-        // Empty input region: a wallpaper must never accept pointer input
-        let input_region = Region::new(compositor).ok();
-        if let Some(r) = &input_region {
-            layer.set_input_region(Some(r.wl_region()));
-        }
-        layer.set_exclusive_zone(-1);
-        layer.set_size(256, 256);
-        layer.set_anchor(Anchor::TOP);
-        surface.commit();
-        drop(input_region);
+    /// A desktop GL 4.3 context, current on no surface where EGL allows it,
+    /// with the state every draw shares set once
+    pub fn new(conn: &Connection, shell: (&CompositorState, &LayerShell), qh: &QueueHandle<AppState>, background: [f32; 4]) -> Self {
         egl.bind_api(egl::OPENGL_API).unwrap_or_else(|e| fatal!("EGL has no desktop OpenGL API ({e}); is the GPU driver's EGL installed?"));
         // SAFETY: the display pointer is the live Wayland connection's
         let display = unsafe { egl.get_display(conn.display().id().as_ptr().cast::<std::ffi::c_void>()) }
@@ -62,13 +60,18 @@ impl Gpu {
             .into_iter()
             .find_map(|minor| egl.create_context(display, config, None, &context_attributes(minor)).ok())
             .unwrap_or_else(|| fatal!("the GPU driver gives no OpenGL 4.3 core context, which cavawall needs"));
-        let wl_egl = WlEglSurface::new(surface.id(), 256, 256).unwrap_or_else(|e| fatal!("cannot create the EGL window ({e})"));
-        // SAFETY: the window was just made for a live wl_surface and lives as
-        // long as this struct, which owns both
-        let egl_surface = unsafe { egl.create_window_surface(display, config, wl_egl.ptr() as egl::NativeWindowType, None) }
-            .unwrap_or_else(|e| fatal!("cannot create the EGL surface ({e})"));
-        egl.make_current(display, Some(egl_surface), Some(egl_surface), Some(context))
-            .unwrap_or_else(|e| fatal!("cannot make the GL context current ({e})"));
+        // EGL 1.5 has surfaceless contexts, as the extension did before it
+        let surfaceless = egl.query_string(Some(display), egl::EXTENSIONS).is_ok_and(|e| e.to_string_lossy().contains("EGL_KHR_surfaceless_context"))
+            || egl.query_string(Some(display), egl::VERSION).is_ok_and(|v| at_least(&v.to_string_lossy(), (1, 5)));
+        let rest = if surfaceless && egl.make_current(display, None, None, Some(context)).is_ok() {
+            Rest::Surfaceless
+        } else {
+            let rest = Rest::bootstrap(display, config, shell, qh);
+            if let Rest::Bootstrap { surface, .. } = &rest {
+                egl.make_current(display, Some(*surface), Some(*surface), Some(context)).unwrap_or_else(|e| fatal!("cannot make the GL context current ({e})"));
+            }
+            rest
+        };
         // Null for what the driver lacks: gl asks for every function it knows
         gl::load_with(|name| egl.get_proc_address(name).map_or(std::ptr::null(), |f| f as *const std::ffi::c_void));
         // SAFETY: a context is current; glGetString points into the driver's
@@ -107,9 +110,10 @@ impl Gpu {
             gl::BlendFuncSeparate(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA, gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
             gl::ClearColor(background[0], background[1], background[2], background[3]);
         }
-        let gpu = Self { display, config, context, swap_damage, persistent, quad_vbo, current: None, bound: None, bootstrap: (surface, layer, wl_egl, egl_surface) };
-        gpu.pace_by_callbacks();
-        gpu
+        if debug_enabled() {
+            say!("GL context {}", if matches!(rest, Rest::Surfaceless) { "on no surface between views" } else { "on a bootstrap surface between views" });
+        }
+        Self { display, config, context, swap_damage, persistent, quad_vbo, current: None, bound: None, rest }
     }
 
     /// Frame callbacks pace a layer surface; the default interval of 1 adds
@@ -137,14 +141,16 @@ impl Gpu {
         self.pace_by_callbacks();
     }
 
-    /// Back on the bootstrap surface, before view `id`'s goes away
+    /// Off view `id`'s surface, before it goes away
     pub fn leave(&mut self, id: u32) {
         if self.current != Some(id) {
             return;
         }
-        let s = self.bootstrap.3;
-        egl.make_current(self.display, Some(s), Some(s), Some(self.context))
-            .unwrap_or_else(|e| fatal!("cannot make the GL context current ({e})"));
+        let surface = match &self.rest {
+            Rest::Surfaceless => None,
+            Rest::Bootstrap { surface, .. } => Some(*surface),
+        };
+        egl.make_current(self.display, surface, surface, Some(self.context)).unwrap_or_else(|e| fatal!("cannot make the GL context current ({e})"));
         self.current = None;
         self.bound = None;
     }
@@ -169,4 +175,35 @@ impl Gpu {
             }
         }
     }
+}
+
+impl Rest {
+    /// A 256x256 layer surface that is never drawn, so never shown, for the
+    /// context to rest on where EGL wants a surface for it
+    fn bootstrap(display: egl::Display, config: egl::Config, (compositor, layer_shell): (&CompositorState, &LayerShell), qh: &QueueHandle<AppState>) -> Self {
+        let surface = compositor.create_surface(qh);
+        let layer = layer_shell.create_layer_surface(qh, surface.clone(), Layer::Bottom, Some("cavawall"), None);
+        // Empty input region: a wallpaper must never accept pointer input
+        let input_region = Region::new(compositor).ok();
+        if let Some(r) = &input_region {
+            layer.set_input_region(Some(r.wl_region()));
+        }
+        layer.set_exclusive_zone(-1);
+        layer.set_size(256, 256);
+        layer.set_anchor(Anchor::TOP);
+        surface.commit();
+        drop(input_region);
+        let wl_egl = WlEglSurface::new(surface.id(), 256, 256).unwrap_or_else(|e| fatal!("cannot create the EGL window ({e})"));
+        // SAFETY: the window was just made for a live wl_surface and lives as
+        // long as this value, which owns both
+        let egl_surface = unsafe { egl.create_window_surface(display, config, wl_egl.ptr() as egl::NativeWindowType, None) }
+            .unwrap_or_else(|e| fatal!("cannot create the EGL surface ({e})"));
+        Self::Bootstrap { surface: egl_surface, _owners: (surface, layer, wl_egl) }
+    }
+}
+
+/// Whether an EGL version string, "1.5 Mesa ..." or the like, is `want` or past
+fn at_least(version: &str, want: (u32, u32)) -> bool {
+    let mut parts = version.split(|c: char| c == '.' || c.is_whitespace()).map(|p| p.parse::<u32>().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= want
 }
