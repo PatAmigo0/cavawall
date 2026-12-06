@@ -345,55 +345,143 @@ impl Occluder {
     }
 }
 
-/// Every occluder filled into `mask`, `w` by `h` texels from the bottom row
-/// up, one bit per occluder as the curve stage tests it. `map` takes the
-/// output's NDC into the surface's, as the bars' PathScale and PathOffset do
+/// An occluder mask, `w` by `h` texels from the bottom row up, a bit per
+/// occluder as the curve stage tests it: a byte a texel for up to eight
+/// occluders, two past that
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mask {
+    Narrow(Vec<u8>),
+    Wide(Vec<u16>),
+}
+
+impl Mask {
+    /// The texels as the GPU takes them, native order
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            // SAFETY: u8 has no alignment or validity requirement, and the
+            // slice covers exactly the texels' own bytes
+            Self::Wide(t) => unsafe { std::slice::from_raw_parts(t.as_ptr().cast(), std::mem::size_of_val(t.as_slice())) },
+            Self::Narrow(t) => t,
+        }
+    }
+
+    /// Texel `i`'s bits
+    #[must_use]
+    pub fn texel(&self, i: usize) -> u16 {
+        match self {
+            Self::Wide(t) => t[i],
+            Self::Narrow(t) => u16::from(t[i]),
+        }
+    }
+}
+
+/// A texel type a mask is made of
+trait Texel: Copy + Default + PartialEq + std::ops::BitXorAssign {
+    fn bit(i: usize) -> Self;
+}
+
+impl Texel for u8 {
+    fn bit(i: usize) -> Self {
+        1 << i
+    }
+}
+
+impl Texel for u16 {
+    fn bit(i: usize) -> Self {
+        1 << i
+    }
+}
+
+/// One outline edge in texel space: the rows whose centres it spans, where it
+/// crosses the first of them and its slope
+struct MaskEdge {
+    first: usize,
+    past: usize,
+    at: (f32, f32),
+    dx_dy: f32,
+    bit: usize,
+}
+
+/// Every occluder filled in, `w` by `h` texels from the bottom row up. `map`
+/// takes the output's NDC into the surface's, as the bars' PathScale and
+/// PathOffset do
 ///
-/// A texel takes a bit when its centre lies inside that outline by parity, so
-/// an outline that crosses itself, or winds back on itself as a ridge does,
-/// is still one shape. `crossings` is scratch kept between placements
-pub fn occluder_mask_into(mask: &mut Vec<u16>, crossings: &mut Vec<f32>, occluders: &[Occluder], fit: Fit, (w, h): (u32, u32), map: ([f32; 2], [f32; 2])) {
+/// A texel takes an occluder's bit when its centre lies inside that outline
+/// by parity, so an outline that crosses itself, or winds back on itself as
+/// a ridge does, is still one shape
+#[must_use]
+pub fn occluder_mask(occluders: &[Occluder], fit: Fit, size: (u32, u32), map: ([f32; 2], [f32; 2])) -> Mask {
+    let shapes = &occluders[..occluders.len().min(16)];
+    if shapes.len() <= 8 { Mask::Narrow(fill::<u8>(shapes, fit, size, map)) } else { Mask::Wide(fill::<u16>(shapes, fit, size, map)) }
+}
+
+/// The fill, a row at a time over every occluder at once. Each row's
+/// crossings are taken left to right with a running XOR of their bits, which
+/// is every occluder's parity at once, and a texel takes the running value
+/// at its centre. Rows nothing crosses are never written: the mask starts as
+/// zero pages
+fn fill<T: Texel>(occluders: &[Occluder], fit: Fit, (w, h): (u32, u32), map: ([f32; 2], [f32; 2])) -> Vec<T> {
     let (cols, rows) = (w as usize, h as usize);
-    mask.clear();
-    mask.resize(cols * rows, 0);
+    let mut mask = vec![T::default(); cols * rows];
     let ([sx, sy], [ox, oy]) = map;
     let (half_w, half_h) = (w as f32 * 0.5, h as f32 * 0.5);
-    for (i, o) in occluders.iter().enumerate().take(16) {
-        let poly: Vec<[f32; 2]> = o
+    let mut edges = Vec::new();
+    for (i, o) in occluders.iter().enumerate() {
+        let poly: Vec<(f32, f32)> = o
             .polygon(fit)
             .iter()
-            .map(|p| [fma(fma(p[0], sx, ox), half_w, half_w), fma(fma(p[1], sy, oy), half_h, half_h)])
+            .map(|p| (fma(fma(p[0], sx, ox), half_w, half_w), fma(fma(p[1], sy, oy), half_h, half_h)))
             .collect();
         if poly.len() < 3 {
             continue;
         }
-        let bit = 1u16 << i;
-        let (low, high) = poly.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p[1]), hi.max(p[1])));
-        // The rows whose centres the outline spans
-        let first = (low - 0.5).ceil().clamp(0.0, h as f32) as usize;
-        let past = (high - 0.5).ceil().clamp(0.0, h as f32) as usize;
-        for row in first..past {
-            let y = row as f32 + 0.5;
-            crossings.clear();
-            for (j, a) in poly.iter().enumerate() {
-                let b = poly[(j + 1) % poly.len()];
-                // Half-open, so a vertex on the line counts once
-                if (a[1] > y) != (b[1] > y) {
-                    crossings.push(fma((y - a[1]) / (b[1] - a[1]), b[0] - a[0], a[0]));
-                }
-            }
-            crossings.sort_unstable_by(f32::total_cmp);
-            let line = &mut mask[row * cols..(row + 1) * cols];
-            for span in crossings.as_chunks::<2>().0 {
-                // Texels whose centre lies in [left, right)
-                let start = (span[0] - 0.5).ceil().clamp(0.0, w as f32) as usize;
-                let end = (span[1] - 0.5).ceil().clamp(0.0, w as f32) as usize;
-                for t in &mut line[start..end.max(start)] {
-                    *t ^= bit;
-                }
+        for (j, &a) in poly.iter().enumerate() {
+            let b = poly[(j + 1) % poly.len()];
+            // Half-open in y, so a vertex on a row's centre line counts once
+            let (low, high) = (a.1.min(b.1), a.1.max(b.1));
+            let first = (low - 0.5).ceil().clamp(0.0, h as f32) as usize;
+            let past = (high - 0.5).ceil().clamp(0.0, h as f32) as usize;
+            if first < past {
+                edges.push(MaskEdge { first, past, at: a, dx_dy: (b.0 - a.0) / (b.1 - a.1), bit: i });
             }
         }
     }
+    edges.sort_unstable_by_key(|e| e.first);
+    let (mut next, mut active, mut crossings) = (0, Vec::<usize>::new(), Vec::<(f32, T)>::new());
+    for row in edges.first().map_or(0, |e| e.first)..rows {
+        while next < edges.len() && edges[next].first == row {
+            active.push(next);
+            next += 1;
+        }
+        active.retain(|&k| edges[k].past > row);
+        if active.is_empty() {
+            if next == edges.len() {
+                break;
+            }
+            continue;
+        }
+        let y = row as f32 + 0.5;
+        crossings.clear();
+        crossings.extend(active.iter().map(|&k| {
+            let e = &edges[k];
+            (fma(y - e.at.1, e.dx_dy, e.at.0), T::bit(e.bit))
+        }));
+        crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let line = &mut mask[row * cols..(row + 1) * cols];
+        let mut inside = T::default();
+        for pair in crossings.windows(2) {
+            inside ^= pair[0].1;
+            if inside == T::default() {
+                continue;
+            }
+            // Texels whose centre lies in [left, right)
+            let start = (pair[0].0 - 0.5).ceil().clamp(0.0, w as f32) as usize;
+            let end = (pair[1].0 - 0.5).ceil().clamp(0.0, w as f32) as usize;
+            line[start..end.max(start)].fill(inside);
+        }
+    }
+    mask
 }
 
 /// How far up every occluder that cuts ALL bars reaches, per x bucket, as a
@@ -1233,8 +1321,8 @@ mod tests {
         let shapes = [ridge, rock, bow];
         // A surface that is part of the output: the box's own map
         for (size, map) in [((64, 48), ([1.0, 1.0], [0.0, 0.0])), ((50, 30), ([1.6, 2.5], [0.3, -0.4]))] {
-            let (mut mask, mut scratch) = (Vec::new(), Vec::new());
-            occluder_mask_into(&mut mask, &mut scratch, &shapes, Fit::STRETCH, size, map);
+            let mask = occluder_mask(&shapes, Fit::STRETCH, size, map);
+            assert!(matches!(mask, Mask::Narrow(_)), "three shapes take a byte a texel");
             let (w, h) = (size.0 as f32, size.1 as f32);
             for (i, s) in shapes.iter().enumerate() {
                 let poly: Vec<[f32; 2]> = s
@@ -1242,7 +1330,8 @@ mod tests {
                     .iter()
                     .map(|p| [(p[0] * map.0[0] + map.1[0] + 1.0) * w / 2.0, (p[1] * map.0[1] + map.1[1] + 1.0) * h / 2.0])
                     .collect();
-                for (t, texel) in mask.iter().enumerate() {
+                for t in 0..(size.0 * size.1) as usize {
+                    let texel = mask.texel(t);
                     let (x, y) = ((t % size.0 as usize) as f32 + 0.5, (t / size.0 as usize) as f32 + 0.5);
                     let inside = (0..poly.len()).fold(false, |inside, j| {
                         let (a, b) = (poly[j], poly[(j + 1) % poly.len()]);
@@ -1253,10 +1342,15 @@ mod tests {
                 }
             }
         }
-        let (mut mask, mut scratch) = (Vec::new(), Vec::new());
-        occluder_mask_into(&mut mask, &mut scratch, &shapes, Fit::STRETCH, (64, 48), ([1.0, 1.0], [0.0, 0.0]));
-        assert_eq!(mask[2 * 64 + 32] & 1, 1, "under the skyline, near the bottom row");
-        assert_eq!(mask[46 * 64 + 32], 0, "above everything, near the top");
+        let mask = occluder_mask(&shapes, Fit::STRETCH, (64, 48), ([1.0, 1.0], [0.0, 0.0]));
+        assert_eq!(mask.texel(2 * 64 + 32) & 1, 1, "under the skyline, near the bottom row");
+        assert_eq!(mask.texel(46 * 64 + 32), 0, "above everything, near the top");
+        // Nine shapes take two bytes a texel, the ninth's bit included
+        let nine: Vec<Occluder> = (0..9).map(|i| Occluder { points: vec![point(0.1 * i as f32, 0.2), point(0.1 * i as f32 + 0.08, 0.2), point(0.1 * i as f32 + 0.04, 0.4)].into(), closed: true }).collect();
+        let wide = occluder_mask(&nine, Fit::STRETCH, (100, 40), ([1.0, 1.0], [0.0, 0.0]));
+        assert!(matches!(wide, Mask::Wide(_)));
+        assert_eq!(wide.bytes().len(), 100 * 40 * 2);
+        assert_eq!(wide.texel(31 * 100 + 84), 1 << 8, "inside the ninth, near its foot");
     }
 
     /// The floor never claims a texel the mask leaves visible, an outline that
@@ -1271,8 +1365,7 @@ mod tests {
         for shape in [hook.clone(), ridge, back] {
             let set = [shape];
             let floor = occluder_floor(&set, 1, Fit::STRETCH);
-            let (mut mask, mut scratch) = (Vec::new(), Vec::new());
-            occluder_mask_into(&mut mask, &mut scratch, &set, Fit::STRETCH, (w, h), ([1.0, 1.0], [0.0, 0.0]));
+            let mask = occluder_mask(&set, Fit::STRETCH, (w, h), ([1.0, 1.0], [0.0, 0.0]));
             let last = (HORIZON_BUCKETS - 1) as f32;
             for col in 0..w {
                 let x = (col as f32 + 0.5) / w as f32;
@@ -1280,7 +1373,7 @@ mod tests {
                 // Texel rows wholly below the floor, a row of slack for the edge
                 let below = (f * h as f32 - 1.0).floor().max(0.0) as u32;
                 for row in 0..below {
-                    assert_eq!(mask[(row * w + col) as usize] & 1, 1, "texel ({col}, {row}) under a floor of {f} at x {x}");
+                    assert_eq!(mask.texel((row * w + col) as usize) & 1, 1, "texel ({col}, {row}) under a floor of {f} at x {x}");
                 }
             }
         }

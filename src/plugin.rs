@@ -12,7 +12,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const MSG_SETUP: u8 = b'S';
 const MSG_HIDE: u8 = b'H';
 const MSG_REFUSED: u8 = b'R';
@@ -20,6 +20,7 @@ const MSG_MONITOR: u8 = b'M';
 const U_FLOAT: u32 = 1;
 const U_INT: u32 = 5;
 const T_R16UI: u32 = 1;
+const T_R8UI: u32 = 3;
 const T_RGBA8: u32 = 2;
 /// Height slots in the ring: the plugin reads the newest while the next fills
 const SLOTS: u32 = 3;
@@ -294,6 +295,7 @@ impl Link {
         for t in &scene.textures {
             let data = put(t.data)?;
             let format = match t.format {
+                Format::R8ui => T_R8UI,
                 Format::R16ui => T_R16UI,
                 Format::Rgba8 => T_RGBA8,
             };

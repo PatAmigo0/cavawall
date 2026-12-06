@@ -577,7 +577,7 @@ unsafe fn warm_up(gpu: &gpu::Gpu, looks: &[look::Look]) {
         gl::BindTexture(gl::TEXTURE_2D, mask);
         gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::NEAREST as i32);
         gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::NEAREST as i32);
-        view::upload_mask(mask, &[0], (1, 1));
+        view::upload_mask(mask, &curve::Mask::Narrow(vec![0]), (1, 1));
         for l in looks {
             l.bind();
             gl::DrawArraysInstancedBaseInstance(gl::TRIANGLE_STRIP, 0, 4, 1, 0);

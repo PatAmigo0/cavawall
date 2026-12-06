@@ -7,7 +7,7 @@
 #include <cstdint>
 
 namespace cava {
-    constexpr uint32_t VERSION = 5;
+    constexpr uint32_t VERSION = 6;
 
     // Offsets are bytes from the start of the scene's memfd, but for the
     // heights, which count from the start of theirs
@@ -40,6 +40,7 @@ namespace cava {
     enum eTexture : uint32_t {
         T_R16UI = 1,
         T_RGBA8,
+        T_R8UI, // the occluder mask of up to eight occluders
     };
 
     struct STexture {

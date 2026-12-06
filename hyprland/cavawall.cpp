@@ -139,6 +139,7 @@ namespace {
 
     size_t texelBytes(cava::eTexture format) {
         switch (format) {
+            case cava::T_R8UI: return 1;
             case cava::T_R16UI: return 2;
             case cava::T_RGBA8: return 4;
         }
@@ -429,16 +430,19 @@ namespace {
             GLuint tex = 0;
             glGenTextures(1, &tex);
             glBindTexture(GL_TEXTURE_2D, tex);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, t.format == cava::T_R16UI ? GL_NEAREST : GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, t.format == cava::T_R16UI ? GL_NEAREST : GL_LINEAR);
+            // Integer textures cannot be filtered, and a filtered one is incomplete
+            const GLint filter = t.format == cava::T_RGBA8 ? GL_LINEAR : GL_NEAREST;
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             const void* px = at<uint8_t>(c, t.data.offset, t.data.length);
             glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            if (t.format == cava::T_R16UI)
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_R16UI, t.width, t.height, 0, GL_RED_INTEGER, GL_UNSIGNED_SHORT, px);
-            else
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, t.width, t.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            switch (t.format) {
+                case cava::T_R8UI: glTexImage2D(GL_TEXTURE_2D, 0, GL_R8UI, t.width, t.height, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, px); break;
+                case cava::T_R16UI: glTexImage2D(GL_TEXTURE_2D, 0, GL_R16UI, t.width, t.height, 0, GL_RED_INTEGER, GL_UNSIGNED_SHORT, px); break;
+                case cava::T_RGBA8: glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, t.width, t.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, px); break;
+            }
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             glBindTexture(GL_TEXTURE_2D, prevTex);
             c.textures.push_back(tex);

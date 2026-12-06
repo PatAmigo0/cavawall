@@ -31,7 +31,9 @@ impl Uniform {
 /// A texture's texel format
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
-    /// One 16-bit integer: the occluder mask
+    /// One 8-bit integer: the occluder mask of up to eight occluders
+    R8ui,
+    /// One 16-bit integer: the occluder mask past eight
     R16ui,
     /// The reveal image
     Rgba8,

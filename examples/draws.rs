@@ -60,9 +60,8 @@ fn main() {
         .collect();
     let built = curve::build(&specs, bars, 1920.0 / 1200.0, curve::Fit::STRETCH);
     // The whole output of a 1920x1200 panel drawn sharp at 1.2
-    let (mut mask, mut scratch) = (Vec::new(), Vec::new());
     let start = std::time::Instant::now();
-    curve::occluder_mask_into(&mut mask, &mut scratch, &occluders, curve::Fit::STRETCH, (2304, 1440), ([1.0, 1.0], [0.0, 0.0]));
+    let mask = curve::occluder_mask(&occluders, curve::Fit::STRETCH, (2304, 1440), ([1.0, 1.0], [0.0, 0.0]));
     let took = start.elapsed();
 
     println!("bars            : {}", built.len());
@@ -74,6 +73,6 @@ fn main() {
     for (i, (s, mask)) in specs.iter().zip(&occlusion.masks).enumerate() {
         println!("  path {i:<2} {} points, cut by {mask:#06b}", s.controls.len());
     }
-    println!("occluder mask   : 2304x1440 in {:.2} ms, once per configure", took.as_secs_f64() * 1e3);
+    println!("occluder mask   : 2304x1440 in {:.2} ms, {} KB, once per configure", took.as_secs_f64() * 1e3, mask.bytes().len() >> 10);
     println!("GL draws/frame  : 1");
 }

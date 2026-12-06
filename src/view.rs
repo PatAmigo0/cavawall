@@ -292,21 +292,20 @@ impl View {
     /// The occluder mask for this surface and its size, in curve mode;
     /// without occluders it is one texel of nothing, which the shader still
     /// samples
-    pub fn mask(&self, look: &Look) -> Option<(Vec<u16>, (u32, u32))> {
+    pub fn mask(&self, look: &Look) -> Option<(curve::Mask, (u32, u32))> {
         if look.mode != Mode::Curve {
             return None;
         }
         if look.occluders.is_empty() || !self.is_curve(look) {
-            return Some((vec![0], (1, 1)));
+            return Some((curve::Mask::Narrow(vec![0]), (1, 1)));
         }
-        let mut bits = Vec::new();
-        curve::occluder_mask_into(&mut bits, &mut Vec::new(), &look.occluders, look.fit_for(self.curve_output), (self.width, self.height), self.path_map());
-        Some((bits, (self.width, self.height)))
+        let mask = curve::occluder_mask(&look.occluders, look.fit_for(self.curve_output), (self.width, self.height), self.path_map());
+        Some((mask, (self.width, self.height)))
     }
 
     /// What the plugin needs to draw this view, given the mask and reveal
     /// pixels made for it
-    pub fn scene<'a>(&'a self, look: &'a Look, mask: Option<&'a (Vec<u16>, (u32, u32))>, reveal: Option<&'a cavawall::qoi::Image>) -> Option<plugin::Scene<'a>> {
+    pub fn scene<'a>(&'a self, look: &'a Look, mask: Option<&'a (curve::Mask, (u32, u32))>, reveal: Option<&'a cavawall::qoi::Image>) -> Option<plugin::Scene<'a>> {
         let sources = look.es_sources.as_ref()?;
         let o = self.surface_origin;
         // Placed in logical pixels; the shaders count in the surface's own
@@ -315,7 +314,8 @@ impl View {
         buffers.extend([1, 3, 4].into_iter().zip(&self.curve_buffers).filter(|(_, b)| !b.is_empty()).map(|(i, b)| (i, b.as_slice())));
         let mut textures = Vec::new();
         if let Some((bits, size)) = mask {
-            textures.push(Texture { unit: 0, format: Format::R16ui, size: *size, data: scene::u16_bytes(bits) });
+            let format = if matches!(bits, curve::Mask::Wide(_)) { Format::R16ui } else { Format::R8ui };
+            textures.push(Texture { unit: 0, format, size: *size, data: bits.bytes() });
         }
         if let Some(img) = reveal {
             textures.push(Texture { unit: 1, format: Format::Rgba8, size: (img.width, img.height), data: &img.rgba });
@@ -391,7 +391,7 @@ impl ViewGl {
                 // incomplete: nearest in both directions, no mipmaps
                 gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::NEAREST as i32);
                 gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::NEAREST as i32);
-                upload_mask(mask_texture, &[0], (1, 1));
+                upload_mask(mask_texture, &curve::Mask::Narrow(vec![0]), (1, 1));
                 // One bar of nothing until a configure, so a draw reads real buffers
                 for (buffer, binding) in storage.iter().zip([1, 3, 4]).filter(|(b, _)| **b != 0) {
                     look::upload_storage(*buffer, binding, &[0u8; 16]);
@@ -446,20 +446,25 @@ impl ViewGl {
     }
 }
 
-/// Fill the occluder mask texture with `bits`, `w` by `h` texels from the
-/// bottom row up
+/// Fill the occluder mask texture with `mask`, `w` by `h` texels from the
+/// bottom row up: a byte or two a texel, as many as its occluders need
 ///
 /// # Safety
 /// A GL context must be current and `texture` a live texture name
-pub unsafe fn upload_mask(texture: u32, bits: &[u16], (w, h): (u32, u32)) {
-    debug_assert_eq!(bits.len(), w as usize * h as usize);
-    // SAFETY: the caller guarantees the context and the name; `bits` holds
-    // exactly the texels GL reads, rows packed at two bytes a texel
+pub unsafe fn upload_mask(texture: u32, mask: &curve::Mask, (w, h): (u32, u32)) {
+    let (format, kind, texel) = match mask {
+        curve::Mask::Narrow(_) => (gl::R8UI, gl::UNSIGNED_BYTE, 1),
+        curve::Mask::Wide(_) => (gl::R16UI, gl::UNSIGNED_SHORT, 2),
+    };
+    let bytes = mask.bytes();
+    debug_assert_eq!(bytes.len(), w as usize * h as usize * texel as usize);
+    // SAFETY: the caller guarantees the context and the name; `bytes` holds
+    // exactly the texels GL reads, rows packed at `texel` bytes a texel
     unsafe {
         gl::ActiveTexture(gl::TEXTURE0);
         gl::BindTexture(gl::TEXTURE_2D, texture);
-        gl::PixelStorei(gl::UNPACK_ALIGNMENT, 2);
-        gl::TexImage2D(gl::TEXTURE_2D, 0, gl::R16UI as i32, w.max(1) as GLsizei, h.max(1) as GLsizei, 0, gl::RED_INTEGER, gl::UNSIGNED_SHORT, bits.as_ptr().cast());
+        gl::PixelStorei(gl::UNPACK_ALIGNMENT, texel);
+        gl::TexImage2D(gl::TEXTURE_2D, 0, format as i32, w.max(1) as GLsizei, h.max(1) as GLsizei, 0, gl::RED_INTEGER, kind, bytes.as_ptr().cast());
         gl::PixelStorei(gl::UNPACK_ALIGNMENT, 4);
     }
 }
